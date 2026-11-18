@@ -1,0 +1,19 @@
+﻿.venv/
+__pycache__/
+*.pyc
+# Roborock login token and any local secrets
+/secrets/
+# Saved cleaning presets (created at runtime)
+/data/
+# Personal photos copied off the tablet, never commit these
+/photo-backup/
+.env
+# Android (the app lives in Home/)
+local.properties
+.gradle/
+build/
+.idea/
+.kotlin/
+*.apk
+# Windows
+Thumbs.db
