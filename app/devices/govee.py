@@ -1,0 +1,146 @@
+"""Govee LAN API (UDP, local, no cloud).
+
+Docs: https://app-h5.govee.com/user-manual/wlan-guide
+  - Discovery: multicast 239.255.255.250:4001, devices reply (unicast) to port 4002
+  - Control/status: unicast to <device ip>:4003, status replies arrive on port 4002
+Each light needs "LAN Control" switched on in the Govee Home app.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+from typing import Optional
+
+MULTICAST_ADDR = ("239.255.255.250", 4001)
+CONTROL_PORT = 4003
+LISTEN_PORT = 4002
+
+
+def _local_ipv4_addresses() -> list[str]:
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except socket.gaierror:
+        return ["0.0.0.0"]
+    ips = {i[4][0] for i in infos if not i[4][0].startswith("127.")}
+    return sorted(ips) or ["0.0.0.0"]
+
+
+class _Protocol(asyncio.DatagramProtocol):
+    def __init__(self, hub: "GoveeLanHub"):
+        self.hub = hub
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        try:
+            msg = json.loads(data.decode())["msg"]
+        except (ValueError, KeyError):
+            return
+        self.hub.handle(addr[0], msg)
+
+
+class GoveeLanHub:
+    """One shared UDP socket on 4002 receiving replies from every Govee device."""
+
+    def __init__(self) -> None:
+        self._transport: Optional[asyncio.DatagramTransport] = None
+        self._pending: dict[str, asyncio.Future] = {}
+        self.found: dict[str, dict] = {}  # ip -> scan data (for discovery)
+
+    async def start(self) -> None:
+        if self._transport:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", LISTEN_PORT))
+        sock.setblocking(False)
+        loop = asyncio.get_running_loop()
+        self._transport, _ = await loop.create_datagram_endpoint(
+            lambda: _Protocol(self), sock=sock
+        )
+
+    def stop(self) -> None:
+        if self._transport:
+            self._transport.close()
+            self._transport = None
+
+    def handle(self, ip: str, msg: dict) -> None:
+        cmd = msg.get("cmd")
+        if cmd == "scan":
+            self.found[ip] = msg.get("data", {})
+        elif cmd == "devStatus":
+            fut = self._pending.pop(ip, None)
+            if fut and not fut.done():
+                fut.set_result(msg.get("data", {}))
+
+    def _send(self, payload: dict, addr: tuple) -> None:
+        assert self._transport, "hub not started"
+        self._transport.sendto(json.dumps({"msg": payload}).encode(), addr)
+
+    async def scan(self, wait: float = 2.0) -> dict[str, dict]:
+        """Multicast a scan out of every local IPv4 interface (PCs often have VPN/virtual
+        adapters, and the OS would otherwise pick just one)."""
+        assert self._transport, "hub not started"
+        self.found.clear()
+        payload = json.dumps(
+            {"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}
+        ).encode()
+        sock = self._transport.get_extra_info("socket")
+        for ip in _local_ipv4_addresses():
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+                self._transport.sendto(payload, MULTICAST_ADDR)
+            except OSError:
+                continue  # interface can't multicast (e.g. down); try the others
+        await asyncio.sleep(wait)
+        return dict(self.found)
+
+    def send_command(self, ip: str, cmd: str, data: dict) -> None:
+        self._send({"cmd": cmd, "data": data}, (ip, CONTROL_PORT))
+
+    async def request_status(self, ip: str, timeout: float = 1.0) -> Optional[dict]:
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[ip] = fut
+        self._send({"cmd": "devStatus", "data": {}}, (ip, CONTROL_PORT))
+        try:
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            self._pending.pop(ip, None)
+            return None
+
+
+class GoveeLight:
+    def __init__(self, id: str, name: str, ip: str, hub: GoveeLanHub):
+        self.id, self.name, self.ip, self.hub = id, name, ip, hub
+        self._cache = {"on": False, "brightness": 100, "color": {"r": 255, "g": 255, "b": 255}}
+        self._online = False
+
+    async def state(self) -> dict:
+        data = await self.hub.request_status(self.ip)
+        if data is not None:
+            self._online = True
+            self._cache = {
+                "on": bool(data.get("onOff")),
+                "brightness": int(data.get("brightness", self._cache["brightness"])),
+                "color": data.get("color", self._cache["color"]),
+            }
+        else:
+            self._online = False
+        return {"id": self.id, "name": self.name, "online": self._online, **self._cache}
+
+    async def set(
+        self,
+        on: Optional[bool] = None,
+        brightness: Optional[int] = None,
+        color: Optional[dict] = None,
+    ) -> None:
+        if on is not None:
+            self.hub.send_command(self.ip, "turn", {"value": 1 if on else 0})
+            self._cache["on"] = on
+        if brightness is not None:
+            b = max(1, min(100, brightness))
+            self.hub.send_command(self.ip, "brightness", {"value": b})
+            self._cache["brightness"] = b
+        if color is not None:
+            c = {k: max(0, min(255, int(color[k]))) for k in "rgb"}
+            self.hub.send_command(self.ip, "colorwc", {"color": c, "colorTemInKelvin": 0})
+            self._cache["color"] = c
