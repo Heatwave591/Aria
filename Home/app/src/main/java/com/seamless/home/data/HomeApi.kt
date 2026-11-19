@@ -1,0 +1,211 @@
+package com.seamless.home.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class Rgb(val r: Int, val g: Int, val b: Int)
+
+data class LightState(
+    val id: String,
+    val name: String,
+    val online: Boolean,
+    val on: Boolean,
+    val brightness: Int,
+    val color: Rgb,
+)
+
+/** API strings: suction quiet|balanced|turbo|max|max_plus, water low|medium|high, mode vacuum|vac_and_mop|mop. */
+data class VacuumSettings(val suction: String? = null, val water: String? = null, val mode: String? = null)
+
+data class VacuumState(
+    val name: String,
+    val online: Boolean,
+    val status: String,
+    val battery: Int,
+    val error: String?,
+    val settings: VacuumSettings = VacuumSettings(),
+    val charging: Boolean = false,
+)
+
+data class Room(val id: Int, val name: String)
+
+/** One room as an aligned rectangle, in map-grid cells (y points down). x1/y1 are exclusive. */
+data class RoomTile(val id: Int, val name: String, val x0: Float, val y0: Float, val x1: Float, val y1: Float)
+
+data class MapPoint(val x: Float, val y: Float)
+
+/** What the Rooms & modes screen draws: room tiles, plus the robot and its dock. */
+data class MapLayout(
+    val rooms: List<RoomTile>,
+    val robot: MapPoint?,
+    val dock: MapPoint?,
+)
+
+data class Preset(val id: String, val name: String, val rooms: List<Int>, val settings: VacuumSettings)
+
+data class Scene(val id: String, val name: String, val icon: String)
+
+data class HomeState(
+    val lights: List<LightState>,
+    val vacuum: VacuumState,
+    val scenes: List<Scene>,
+    val presets: List<Preset>,
+)
+
+class ApiException(message: String) : Exception(message)
+
+/** Talks to the Python bridge (see /app in the repo root). Plain HTTP + JSON. */
+class HomeApi(baseUrl: String) {
+    private val base = baseUrl.trim().trimEnd('/')
+
+    suspend fun state(): HomeState = parseState(text("GET", "/api/state"))
+
+    suspend fun setLight(id: String, on: Boolean? = null, brightness: Int? = null, color: Rgb? = null) {
+        val body = JSONObject().apply {
+            on?.let { put("on", it) }
+            brightness?.let { put("brightness", it) }
+            color?.let { put("color", JSONObject().put("r", it.r).put("g", it.g).put("b", it.b)) }
+        }
+        text("POST", "/api/lights/$id", body.toString())
+    }
+
+    suspend fun vacuum(action: String) {
+        text("POST", "/api/vacuum/$action")
+    }
+
+    suspend fun runScene(id: String) {
+        text("POST", "/api/scenes/$id")
+    }
+
+    // --- vacuum rooms, modes, map, presets ---
+
+    /** Tidy room tiles + robot/dock/no-go zones for drawing the map. */
+    suspend fun layout(): MapLayout {
+        val o = JSONObject(text("GET", "/api/vacuum/layout"))
+        fun point(p: JSONObject?) = p?.let { MapPoint(it.getDouble("x").toFloat(), it.getDouble("y").toFloat()) }
+        return MapLayout(
+            rooms = o.getJSONArray("rooms").mapObjects { r ->
+                RoomTile(
+                    r.getInt("id"), r.getString("name"),
+                    r.getDouble("x0").toFloat(), r.getDouble("y0").toFloat(),
+                    r.getDouble("x1").toFloat(), r.getDouble("y1").toFloat(),
+                )
+            },
+            robot = point(o.optJSONObject("robot")),
+            dock = point(o.optJSONObject("dock")),
+        )
+    }
+
+    suspend fun setSettings(s: VacuumSettings) {
+        text("POST", "/api/vacuum/settings", settingsJson(s).toString())
+    }
+
+    suspend fun cleanRooms(rooms: List<Int>) {
+        text("POST", "/api/vacuum/clean", JSONObject().put("rooms", JSONArray(rooms)).toString())
+    }
+
+    suspend fun createPreset(name: String, rooms: List<Int>, s: VacuumSettings) {
+        val body = settingsJson(s).put("name", name).put("rooms", JSONArray(rooms))
+        text("POST", "/api/presets", body.toString())
+    }
+
+    suspend fun deletePreset(id: String) {
+        text("DELETE", "/api/presets/$id")
+    }
+
+    suspend fun runPreset(id: String) {
+        text("POST", "/api/presets/$id/run")
+    }
+
+    private fun settingsJson(s: VacuumSettings) = JSONObject().apply {
+        s.suction?.let { put("suction", it) }
+        s.water?.let { put("water", it) }
+        s.mode?.let { put("mode", it) }
+    }
+
+    // --- plumbing ---
+
+    private suspend fun text(method: String, path: String, body: String? = null): String =
+        bytes(method, path, body).toString(Charsets.UTF_8)
+
+    private suspend fun bytes(method: String, path: String, body: String? = null): ByteArray =
+        withContext(Dispatchers.IO) {
+            val conn = URL(base + path).openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = method
+                conn.connectTimeout = 3_000
+                conn.readTimeout = 45_000 // the Roborock goes via the cloud; the map in particular can be slow
+                if (body != null) {
+                    conn.doOutput = true
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val data = stream?.use { it.readBytes() } ?: ByteArray(0)
+                if (code !in 200..299) {
+                    throw ApiException(errorDetail(data.toString(Charsets.UTF_8)) ?: "Bridge returned HTTP $code")
+                }
+                data
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+    /** The bridge's error body is {"detail": "message"} (or a list for validation errors). */
+    private fun errorDetail(text: String): String? = runCatching {
+        val o = JSONObject(text)
+        val d = o.opt("detail")
+        if (d is JSONArray) d.optJSONObject(0)?.optString("msg") else (d as? String)?.ifBlank { null }
+    }.getOrNull()
+
+    private fun parseSettings(o: JSONObject?) = VacuumSettings(
+        suction = o?.optString("suction")?.ifBlank { null },
+        water = o?.optString("water")?.ifBlank { null },
+        mode = o?.optString("mode")?.ifBlank { null },
+    )
+
+    private fun parseState(text: String): HomeState {
+        val o = JSONObject(text)
+        val lights = o.getJSONArray("lights").mapObjects { l ->
+            val c = l.getJSONObject("color")
+            LightState(
+                id = l.getString("id"),
+                name = l.getString("name"),
+                online = l.optBoolean("online", true),
+                on = l.getBoolean("on"),
+                brightness = l.getInt("brightness"),
+                color = Rgb(c.getInt("r"), c.getInt("g"), c.getInt("b")),
+            )
+        }
+        val v = o.getJSONObject("vacuum")
+        val vacuum = VacuumState(
+            name = v.optString("name", "Vacuum"),
+            online = v.optBoolean("online", false),
+            status = v.optString("status", "unavailable"),
+            battery = v.optInt("battery", 0),
+            error = if (v.isNull("error")) null else v.optString("error").ifBlank { null },
+            settings = parseSettings(v.optJSONObject("settings")),
+            charging = v.optBoolean("charging", false),
+        )
+        val scenes = o.getJSONArray("scenes").mapObjects { s ->
+            Scene(s.getString("id"), s.getString("name"), s.optString("icon", ""))
+        }
+        val presets = (o.optJSONArray("presets") ?: JSONArray()).mapObjects { p ->
+            Preset(
+                id = p.getString("id"),
+                name = p.getString("name"),
+                rooms = p.getJSONArray("rooms").let { a -> (0 until a.length()).map { a.getInt(it) } },
+                settings = parseSettings(p),
+            )
+        }
+        return HomeState(lights, vacuum, scenes, presets)
+    }
+
+    private fun <T> JSONArray.mapObjects(f: (JSONObject) -> T): List<T> =
+        (0 until length()).map { f(getJSONObject(it)) }
+}
