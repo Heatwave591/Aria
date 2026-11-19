@@ -1,0 +1,247 @@
+"""Home dashboard backend. Run: python run.py   (or: uvicorn app.main:app --host 0.0.0.0 --port 8000)"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from app.devices.base import VACUUM_ACTIONS, CleanMode, Suction, Water
+from app.devices.govee import GoveeLanHub, GoveeLight
+from app.devices.mock import MockLight, MockVacuum
+from app.devices.roborock import RoborockVacuum
+from app.presets import PresetStore
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = Path(os.environ.get("HOME_CONFIG", ROOT / "config.json"))
+PRESETS_PATH = Path(os.environ.get("HOME_PRESETS", ROOT / "data" / "presets.json"))
+
+
+class Color(BaseModel):
+    r: int = Field(ge=0, le=255)
+    g: int = Field(ge=0, le=255)
+    b: int = Field(ge=0, le=255)
+
+
+class LightUpdate(BaseModel):
+    on: Optional[bool] = None
+    brightness: Optional[int] = Field(default=None, ge=1, le=100)
+    color: Optional[Color] = None
+
+
+class VacuumSettings(BaseModel):
+    suction: Optional[Suction] = None
+    water: Optional[Water] = None
+    mode: Optional[CleanMode] = None
+
+
+class CleanRequest(VacuumSettings):
+    """Clean these rooms; any settings given are applied first."""
+
+    rooms: list[int] = Field(min_length=1, max_length=32)
+
+
+class PresetIn(CleanRequest):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class Home:
+    def __init__(self, config: dict):
+        self.config = config
+        self.hub = GoveeLanHub()
+        self.lights: dict = {}
+        self.vacuum = None
+        self.scenes: list = config.get("scenes", [])
+        self.presets = PresetStore(PRESETS_PATH)
+
+    async def start(self) -> None:
+        for cfg in self.config.get("lights", []):
+            kind = cfg.get("type", "mock")
+            if kind == "mock":
+                self.lights[cfg["id"]] = MockLight(cfg["id"], cfg["name"])
+            elif kind == "govee":
+                await self.hub.start()
+                self.lights[cfg["id"]] = GoveeLight(cfg["id"], cfg["name"], cfg["ip"], self.hub)
+            else:
+                raise ValueError(f"Unknown light type: {kind!r}")
+        vcfg = self.config.get("vacuum", {"type": "mock"})
+        name = vcfg.get("name", "Vacuum")
+        if vcfg["type"] == "mock":
+            self.vacuum = MockVacuum(name)
+        elif vcfg["type"] == "roborock":
+            token = ROOT / vcfg.get("token_file", "secrets/roborock.json")
+            self.vacuum = RoborockVacuum(name, token, vcfg.get("device_name"), vcfg.get("room_names"))
+        else:
+            raise ValueError(f"Unknown vacuum type: {vcfg['type']!r}")
+
+    async def stop(self) -> None:
+        self.hub.stop()
+        close = getattr(self.vacuum, "close", None)
+        if close:
+            await close()
+
+    async def clean(self, req: CleanRequest | dict) -> None:
+        """Apply any settings, then start cleaning the rooms."""
+        r = req if isinstance(req, CleanRequest) else CleanRequest(**req)
+        if r.suction or r.water or r.mode:
+            await self.vacuum.set_settings(r.suction, r.water, r.mode)
+        await self.vacuum.clean_rooms(r.rooms)
+
+    async def run_scene(self, scene: dict) -> None:
+        jobs = []
+        for act in scene["actions"]:
+            if "light" in act:
+                targets = self.lights.values() if act["light"] == "all" else [self.lights[act["light"]]]
+                for light in targets:
+                    jobs.append(light.set(act.get("on"), act.get("brightness"), act.get("color")))
+            if "vacuum" in act:
+                jobs.append(self.vacuum.command(act["vacuum"]))
+            if "preset" in act:
+                preset = self.presets.get(act["preset"])
+                if preset is None:
+                    raise HTTPException(404, f"Scene uses unknown preset {act['preset']!r}")
+                jobs.append(self.clean(preset))
+        # One failing device shouldn't stop the rest of the scene.
+        results = await asyncio.gather(*jobs, return_exceptions=True)
+        errors = [str(r) for r in results if isinstance(r, Exception)]
+        if errors:
+            raise HTTPException(502, "; ".join(errors))
+
+
+home: Home
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global home
+    home = Home(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")))
+    await home.start()
+    yield
+    await home.stop()
+
+
+app = FastAPI(title="Aria", lifespan=lifespan)
+
+
+async def _vacuum(call):
+    """Run a vacuum call; device problems (offline, not logged in, bad room) become a readable 503."""
+    try:
+        return await call
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
+
+
+@app.get("/api/state")
+async def get_state():
+    lights = await asyncio.gather(*(l.state() for l in home.lights.values()))
+    return {
+        "lights": lights,
+        "vacuum": await home.vacuum.state(),
+        "scenes": [{k: s[k] for k in ("id", "name", "icon") if k in s} for s in home.scenes],
+        "presets": home.presets.all(),
+    }
+
+
+@app.post("/api/lights/{light_id}")
+async def update_light(light_id: str, body: LightUpdate):
+    light = home.lights.get(light_id)
+    if not light:
+        raise HTTPException(404, "Unknown light")
+    await light.set(body.on, body.brightness, body.color.model_dump() if body.color else None)
+    return await light.state()
+
+
+# --- vacuum: rooms, modes, map (declared before the generic /api/vacuum/{action}) ---------------
+
+
+@app.get("/api/vacuum/rooms")
+async def vacuum_rooms():
+    return await _vacuum(home.vacuum.rooms())
+
+
+@app.get("/api/vacuum/layout")
+async def vacuum_layout():
+    layout = await _vacuum(home.vacuum.layout())
+    if not layout:
+        raise HTTPException(404, "No map available")
+    return layout
+
+
+@app.get("/api/vacuum/map.png")
+async def vacuum_map():
+    png = await _vacuum(home.vacuum.map_png())
+    if not png:
+        raise HTTPException(404, "No map available")
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/vacuum/settings")
+async def vacuum_settings(body: VacuumSettings):
+    await _vacuum(home.vacuum.set_settings(body.suction, body.water, body.mode))
+    return await home.vacuum.state()
+
+
+@app.post("/api/vacuum/clean")
+async def vacuum_clean(body: CleanRequest):
+    await _vacuum(home.clean(body))
+    return await home.vacuum.state()
+
+
+@app.post("/api/vacuum/{action}")
+async def vacuum_command(action: str):
+    if action not in VACUUM_ACTIONS:
+        raise HTTPException(400, f"Action must be one of {VACUUM_ACTIONS}")
+    await _vacuum(home.vacuum.command(action))
+    return await home.vacuum.state()
+
+
+# --- presets ------------------------------------------------------------------------------------
+
+
+@app.get("/api/presets")
+async def list_presets():
+    return home.presets.all()
+
+
+@app.post("/api/presets", status_code=201)
+async def create_preset(body: PresetIn):
+    return home.presets.add(body.model_dump(exclude_none=True))
+
+
+@app.delete("/api/presets/{preset_id}")
+async def delete_preset(preset_id: str):
+    if not home.presets.delete(preset_id):
+        raise HTTPException(404, "Unknown preset")
+    return {"ok": True}
+
+
+@app.post("/api/presets/{preset_id}/run")
+async def run_preset(preset_id: str):
+    preset = home.presets.get(preset_id)
+    if preset is None:
+        raise HTTPException(404, "Unknown preset")
+    await _vacuum(home.clean(preset))
+    return await home.vacuum.state()
+
+
+# --- scenes / health ----------------------------------------------------------------------------
+
+
+@app.post("/api/scenes/{scene_id}")
+async def run_scene(scene_id: str):
+    scene = next((s for s in home.scenes if s["id"] == scene_id), None)
+    if not scene:
+        raise HTTPException(404, "Unknown scene")
+    await home.run_scene(scene)
+    return {"ok": True}
+
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True, "lights": len(home.lights), "scenes": len(home.scenes)}

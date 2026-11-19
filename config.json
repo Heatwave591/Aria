@@ -1,0 +1,40 @@
+{
+  "lights": [
+    {"id": "desk", "name": "Desk Lamp", "type": "mock"},
+    {"id": "strip", "name": "TV Light Strip", "type": "mock"},
+    {"id": "floor", "name": "Floor Lamp", "type": "mock"}
+  ],
+  "vacuum": {
+    "type": "roborock",
+    "name": "Roborock",
+    "room_names": {"10": "Living room", "11": "Bedroom", "12": "Hallway", "13": "Dining room", "14": "Kitchen"}
+  },
+  "scenes": [
+    {
+      "id": "movie", "name": "Movie night", "icon": "🎬",
+      "actions": [
+        {"light": "all", "on": true, "brightness": 15, "color": {"r": 255, "g": 140, "b": 60}},
+        {"vacuum": "dock"}
+      ]
+    },
+    {
+      "id": "bright", "name": "Bright", "icon": "☀️",
+      "actions": [
+        {"light": "all", "on": true, "brightness": 100, "color": {"r": 255, "g": 244, "b": 229}}
+      ]
+    },
+    {
+      "id": "leaving", "name": "Leaving home", "icon": "🚪",
+      "actions": [
+        {"light": "all", "on": false},
+        {"vacuum": "start"}
+      ]
+    },
+    {
+      "id": "night", "name": "Goodnight", "icon": "🌙",
+      "actions": [
+        {"light": "all", "on": false}
+      ]
+    }
+  ]
+}
