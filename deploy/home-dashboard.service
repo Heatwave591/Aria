@@ -1,0 +1,15 @@
+[Unit]
+Description=Aria bridge (Govee + Roborock API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Adjust User and the two paths below to match your Pi.
+User=pi
+WorkingDirectory=/home/pi/Seamless-Home-Automation
+ExecStart=/home/pi/Seamless-Home-Automation/.venv/bin/python run.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
