@@ -67,7 +67,9 @@ class Home:
                 self.lights[cfg["id"]] = MockLight(cfg["id"], cfg["name"])
             elif kind == "govee":
                 await self.hub.start()
-                self.lights[cfg["id"]] = GoveeLight(cfg["id"], cfg["name"], cfg["ip"], self.hub)
+                self.lights[cfg["id"]] = GoveeLight(
+                    cfg["id"], cfg["name"], cfg["ip"], self.hub, cfg.get("device")
+                )
             else:
                 raise ValueError(f"Unknown light type: {kind!r}")
         vcfg = self.config.get("vacuum", {"type": "mock"})

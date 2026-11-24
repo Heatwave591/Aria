@@ -112,7 +112,10 @@ Lights, vacuum and scenes are defined in `config.json`.
 
 1. Govee Home app -> the bulb -> settings -> turn on **LAN Control**.
 2. On the Pi: `python -m app.scan` prints the bulb's IP.
-3. In `config.json`, change the light to `{"id": "bulb", "name": "Bulb", "type": "govee", "ip": "<ip from scan>"}`.
+3. In `config.json`, change the light to
+   `{"id": "bulb", "name": "Bulb", "type": "govee", "ip": "<ip from scan>", "device": "<device id from scan>"}`.
+   The `device` id lets the bridge find the bulb again if the router gives it a new address
+   (it rescans when the bulb stops answering), so no fixed IP or DHCP reservation is needed.
 
 Run the scan on the Pi rather than on Windows: the Windows firewall blocks the Store Python's
 UDP on "Public" Wi-Fi networks, so the bulb's replies never arrive. Giving the Pi a fixed IP

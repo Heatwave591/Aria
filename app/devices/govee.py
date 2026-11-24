@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import socket
+import time
 from typing import Optional
+
+log = logging.getLogger("uvicorn.error")
 
 MULTICAST_ADDR = ("239.255.255.250", 4001)
 CONTROL_PORT = 4003
@@ -45,6 +49,8 @@ class GoveeLanHub:
         self._transport: Optional[asyncio.DatagramTransport] = None
         self._pending: dict[str, asyncio.Future] = {}
         self.found: dict[str, dict] = {}  # ip -> scan data (for discovery)
+        self._scan_lock = asyncio.Lock()
+        self._last_scan = float("-inf")
 
     async def start(self) -> None:
         if self._transport:
@@ -94,6 +100,15 @@ class GoveeLanHub:
         await asyncio.sleep(wait)
         return dict(self.found)
 
+    async def rescan(self, wait: float = 2.0, min_interval: float = 20.0) -> dict[str, dict]:
+        """Scan again, but at most once per min_interval seconds however many lights ask at once
+        (when the router hands out new addresses, all the lights notice together)."""
+        async with self._scan_lock:
+            if time.monotonic() - self._last_scan >= min_interval:
+                await self.scan(wait)
+                self._last_scan = time.monotonic()
+            return dict(self.found)
+
     def send_command(self, ip: str, cmd: str, data: dict) -> None:
         self._send({"cmd": cmd, "data": data}, (ip, CONTROL_PORT))
 
@@ -109,13 +124,29 @@ class GoveeLanHub:
 
 
 class GoveeLight:
-    def __init__(self, id: str, name: str, ip: str, hub: GoveeLanHub):
-        self.id, self.name, self.ip, self.hub = id, name, ip, hub
+    def __init__(self, id: str, name: str, ip: str, hub: GoveeLanHub, device: Optional[str] = None):
+        """ip is where the light was last seen. With device (the id `python -m app.scan` prints),
+        the light is found again by rescanning whenever the router gives it a new address."""
+        self.id, self.name, self.ip, self.hub, self.device = id, name, ip, hub, device
         self._cache = {"on": False, "brightness": 100, "color": {"r": 255, "g": 255, "b": 255}}
         self._online = False
 
+    async def _relocate(self) -> bool:
+        """Look for this light on the network by its device id; True if it was found."""
+        if not self.device:
+            return False
+        for ip, data in (await self.hub.rescan()).items():
+            if data.get("device") == self.device:
+                if ip != self.ip:
+                    log.info("Govee %s moved from %s to %s", self.name, self.ip, ip)
+                    self.ip = ip
+                return True
+        return False
+
     async def state(self) -> dict:
         data = await self.hub.request_status(self.ip)
+        if data is None and await self._relocate():
+            data = await self.hub.request_status(self.ip)
         if data is not None:
             self._online = True
             self._cache = {
@@ -133,6 +164,8 @@ class GoveeLight:
         brightness: Optional[int] = None,
         color: Optional[dict] = None,
     ) -> None:
+        if not self._online:
+            await self._relocate()  # last poll failed (or none yet): the address may be stale
         if on is not None:
             self.hub.send_command(self.ip, "turn", {"value": 1 if on else 0})
             self._cache["on"] = on

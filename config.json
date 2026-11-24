@@ -1,8 +1,8 @@
 {
   "lights": [
-    {"id": "desk", "name": "Desk Lamp", "type": "mock"},
-    {"id": "strip", "name": "TV Light Strip", "type": "mock"},
-    {"id": "floor", "name": "Floor Lamp", "type": "mock"}
+    {"id": "lamp", "name": "Lamp", "type": "govee", "ip": "192.168.1.104", "device": "24:D8:D4:13:68:A1:BB:E8"},
+    {"id": "uplight", "name": "Uplight", "type": "govee", "ip": "192.168.1.169", "device": "12:47:D4:13:68:A3:F9:30"},
+    {"id": "floor", "name": "Floor", "type": "govee", "ip": "192.168.1.15", "device": "44:72:D4:13:68:74:18:98"}
   ],
   "vacuum": {
     "type": "roborock",
