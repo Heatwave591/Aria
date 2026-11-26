@@ -128,7 +128,7 @@ class GoveeLight:
         """ip is where the light was last seen. With device (the id `python -m app.scan` prints),
         the light is found again by rescanning whenever the router gives it a new address."""
         self.id, self.name, self.ip, self.hub, self.device = id, name, ip, hub, device
-        self._cache = {"on": False, "brightness": 100, "color": {"r": 255, "g": 255, "b": 255}}
+        self._cache = {"on": False, "brightness": 100, "color": {"r": 255, "g": 255, "b": 255}, "kelvin": 0}
         self._online = False
 
     async def _relocate(self) -> bool:
@@ -153,6 +153,8 @@ class GoveeLight:
                 "on": bool(data.get("onOff")),
                 "brightness": int(data.get("brightness", self._cache["brightness"])),
                 "color": data.get("color", self._cache["color"]),
+                # 0 means the light is in RGB colour mode; otherwise it is in white (colour temperature) mode
+                "kelvin": int(data.get("colorTemInKelvin", 0)),
             }
         else:
             self._online = False
@@ -163,6 +165,7 @@ class GoveeLight:
         on: Optional[bool] = None,
         brightness: Optional[int] = None,
         color: Optional[dict] = None,
+        kelvin: Optional[int] = None,
     ) -> None:
         if not self._online:
             await self._relocate()  # last poll failed (or none yet): the address may be stale
@@ -176,4 +179,9 @@ class GoveeLight:
         if color is not None:
             c = {k: max(0, min(255, int(color[k]))) for k in "rgb"}
             self.hub.send_command(self.ip, "colorwc", {"color": c, "colorTemInKelvin": 0})
-            self._cache["color"] = c
+            self._cache["color"], self._cache["kelvin"] = c, 0
+        elif kelvin is not None:
+            # White mode: the bulb ignores the RGB value when a colour temperature is given.
+            k = max(2000, min(9000, int(kelvin)))
+            self.hub.send_command(self.ip, "colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": k})
+            self._cache["kelvin"] = k

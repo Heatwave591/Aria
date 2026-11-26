@@ -11,6 +11,14 @@
   },
   "scenes": [
     {
+      "id": "golden", "name": "Golden hour", "icon": "🌇",
+      "actions": [
+        {"light": "lamp", "on": true, "brightness": 27, "kelvin": 2700},
+        {"light": "uplight", "on": true, "brightness": 100, "kelvin": 2700},
+        {"light": "floor", "on": true, "brightness": 30, "kelvin": 2700}
+      ]
+    },
+    {
       "id": "movie", "name": "Movie night", "icon": "🎬",
       "actions": [
         {"light": "all", "on": true, "brightness": 15, "color": {"r": 255, "g": 140, "b": 60}},
@@ -25,13 +33,6 @@
     },
     {
       "id": "leaving", "name": "Leaving home", "icon": "🚪",
-      "actions": [
-        {"light": "all", "on": false},
-        {"vacuum": "start"}
-      ]
-    },
-    {
-      "id": "night", "name": "Goodnight", "icon": "🌙",
       "actions": [
         {"light": "all", "on": false}
       ]

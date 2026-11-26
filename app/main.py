@@ -33,6 +33,7 @@ class LightUpdate(BaseModel):
     on: Optional[bool] = None
     brightness: Optional[int] = Field(default=None, ge=1, le=100)
     color: Optional[Color] = None
+    kelvin: Optional[int] = Field(default=None, ge=2000, le=9000)  # white mode; ignored if color is given
 
 
 class VacuumSettings(BaseModel):
@@ -101,7 +102,9 @@ class Home:
             if "light" in act:
                 targets = self.lights.values() if act["light"] == "all" else [self.lights[act["light"]]]
                 for light in targets:
-                    jobs.append(light.set(act.get("on"), act.get("brightness"), act.get("color")))
+                    jobs.append(
+                        light.set(act.get("on"), act.get("brightness"), act.get("color"), act.get("kelvin"))
+                    )
             if "vacuum" in act:
                 jobs.append(self.vacuum.command(act["vacuum"]))
             if "preset" in act:
@@ -155,7 +158,9 @@ async def update_light(light_id: str, body: LightUpdate):
     light = home.lights.get(light_id)
     if not light:
         raise HTTPException(404, "Unknown light")
-    await light.set(body.on, body.brightness, body.color.model_dump() if body.color else None)
+    await light.set(
+        body.on, body.brightness, body.color.model_dump() if body.color else None, body.kelvin
+    )
     return await light.state()
 
 

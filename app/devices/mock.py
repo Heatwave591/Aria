@@ -13,6 +13,7 @@ class MockLight:
         self._on = False
         self._brightness = 80
         self._color = {"r": 255, "g": 244, "b": 229}
+        self._kelvin = 0
 
     async def state(self) -> dict:
         return {
@@ -22,6 +23,7 @@ class MockLight:
             "on": self._on,
             "brightness": self._brightness,
             "color": self._color,
+            "kelvin": self._kelvin,
         }
 
     async def set(
@@ -29,6 +31,7 @@ class MockLight:
         on: Optional[bool] = None,
         brightness: Optional[int] = None,
         color: Optional[dict] = None,
+        kelvin: Optional[int] = None,
     ) -> None:
         if on is not None:
             self._on = on
@@ -36,6 +39,9 @@ class MockLight:
             self._brightness = max(1, min(100, brightness))
         if color is not None:
             self._color = {k: max(0, min(255, int(color[k]))) for k in "rgb"}
+            self._kelvin = 0
+        elif kelvin is not None:
+            self._kelvin = max(2000, min(9000, int(kelvin)))
 
 
 class MockVacuum:
