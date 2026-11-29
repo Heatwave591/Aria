@@ -15,6 +15,7 @@ from typing import Optional
 
 from roborock.data import UserData
 from roborock.data.b01_q7.b01_q7_code_mappings import CleanTypeMapping, SCWindMapping, WaterLevelMapping
+from roborock.devices.cache import InMemoryCache
 from roborock.devices.device_manager import UserParams, create_device_manager
 from roborock.roborock_message import RoborockB01Props
 
@@ -23,6 +24,12 @@ from app.maplayout import build_tiles, tiles_from_boxes
 log = logging.getLogger(__name__)
 
 MAP_TTL_SECONDS = 20  # the map is a heavier request, so reuse it briefly
+
+# The app polls every few seconds, and the library only allows a few account lookups
+# (5 an hour, 40 a day), so a failed connection must not be retried on every poll.
+RETRY_DELAYS = (30, 120, 600, 900)  # seconds to wait after each failed connect in a row
+MAX_FAILURES = 3  # failed requests in a row before the connection is rebuilt
+MIN_REBUILD_SECONDS = 300  # and never rebuild a connection younger than this
 
 # WorkStatusMapping member name -> the status the dashboard understands
 _STATUS_MAP = {
@@ -124,6 +131,13 @@ class RoborockVacuum:
         self._room_names = {str(k): v for k, v in (room_names or {}).items()}
         self._manager = None
         self._q7 = None
+        # Kept across reconnects, so only the first successful connect looks up the account.
+        self._cache = InMemoryCache()
+        self._connected_at = 0.0
+        self._failures = 0  # failed requests in a row
+        self._connect_failures = 0  # failed connects in a row
+        self._retry_at = 0.0
+        self._connect_error = ""
         self._lock = asyncio.Lock()
         self._map_lock = asyncio.Lock()
         self._map_png: Optional[bytes] = None
@@ -138,21 +152,47 @@ class RoborockVacuum:
                 return self._q7
             if not self._token_file.exists():
                 raise RuntimeError("Not logged in to Roborock. Run: python -m app.roborock_login")
+            if time.monotonic() < self._retry_at:
+                raise RuntimeError(self._connect_error)
             email, user_data = load_login(self._token_file)
             try:
-                manager = await create_device_manager(UserParams(username=email, user_data=user_data))
+                manager = await create_device_manager(
+                    UserParams(username=email, user_data=user_data), cache=self._cache
+                )
                 devices = await manager.get_devices()
             except Exception as e:  # network/auth problems
-                raise RuntimeError(f"Roborock connection failed: {e}") from e
+                raise self._connect_failed(f"Roborock connection failed: {e}") from e
             for dev in devices:
                 if dev.b01_q7_properties is None:
                     continue
                 if self._device_name and getattr(dev, "name", None) != self._device_name:
                     continue
                 self._manager, self._q7 = manager, dev.b01_q7_properties
+                self._connected_at = time.monotonic()
+                self._connect_failures = self._failures = 0
                 return self._q7
             await manager.close()
-            raise RuntimeError("No Roborock Q7 device found on this account")
+            self._cache = InMemoryCache()  # look the account up again next time
+            raise self._connect_failed("No Roborock Q7 device found on this account")
+
+    def _connect_failed(self, message: str) -> RuntimeError:
+        """Remember the failure and hold off the next attempt, longer each time."""
+        delay = RETRY_DELAYS[min(self._connect_failures, len(RETRY_DELAYS) - 1)]
+        self._connect_failures += 1
+        self._retry_at = time.monotonic() + delay
+        self._connect_error = message
+        log.warning("%s (next attempt in %ss)", message, delay)
+        return RuntimeError(message)
+
+    async def _request_failed(self, error: BaseException) -> None:
+        """One slow reply is normal. Rebuild only after several failures in a row."""
+        self._failures += 1
+        if self._failures <= MAX_FAILURES:
+            log.warning("Roborock request failed (%s in a row): %r", self._failures, error)
+        if self._failures >= MAX_FAILURES and time.monotonic() - self._connected_at >= MIN_REBUILD_SECONDS:
+            log.warning("rebuilding the Roborock connection")
+            self._failures = 0
+            await self._reset()
 
     async def _reset(self) -> None:
         """Drop the connection so the next call reconnects (e.g. after a network blip)."""
@@ -174,6 +214,9 @@ class RoborockVacuum:
         }
         try:
             q7 = await self._connect()
+        except Exception as e:  # already logged, and retried later
+            return {**base, "error": str(e) or type(e).__name__}
+        try:
             props = await asyncio.wait_for(
                 q7.query_values(
                     [
@@ -187,8 +230,9 @@ class RoborockVacuum:
                 timeout=10,
             )
         except Exception as e:
-            await self._reset()
+            await self._request_failed(e)
             return {**base, "error": str(e) or type(e).__name__}
+        self._failures = 0
         status = getattr(props.status, "name", None) if props else None
         settings = {
             "suction": _value(props.wind) if props else None,
@@ -281,8 +325,8 @@ class RoborockVacuum:
             self._map_at = time.monotonic()
 
     async def _call(self, fn) -> None:
-        """Run fn(q7). Failures become RuntimeError with a readable message; network-ish failures
-        also drop the connection so the next call reconnects."""
+        """Run fn(q7). Failures become RuntimeError with a readable message; repeated network-ish
+        failures also drop the connection so a later call reconnects."""
         q7 = await self._connect()
         try:
             await fn(q7)
@@ -291,7 +335,7 @@ class RoborockVacuum:
         except ValueError as e:  # bad value from the caller, the connection is fine
             raise RuntimeError(str(e)) from e
         except Exception as e:
-            await self._reset()
+            await self._request_failed(e)
             raise RuntimeError(f"Roborock request failed: {e}") from e
 
     async def close(self) -> None:
