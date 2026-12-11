@@ -52,6 +52,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.seamless.home.HomeViewModel
+import com.seamless.home.data.FoundLight
 import com.seamless.home.data.LightState
 import com.seamless.home.data.Preset
 import com.seamless.home.data.Rgb
@@ -168,6 +170,7 @@ private fun Dashboard(vm: HomeViewModel) {
     }
 
     VacuumDetailDialog(vm)
+    AddLightDialog(vm)
 
     if (showSettings) SettingsDialog(ui.baseUrl, idleMinutes, { showSettings = false }) { url, idle ->
         vm.setBaseUrl(url)
@@ -225,16 +228,211 @@ private fun ScenesRow(scenes: List<Scene>, onRun: (String) -> Unit) {
 
 @Composable
 private fun Lights(lights: List<LightState>, vm: HomeViewModel) {
-    Text("Lights", style = MaterialTheme.typography.titleLarge)
+    var moving by remember { mutableStateOf<LightState?>(null) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Lights", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+        TextButton(onClick = vm::openAddLight) { Text("Add light") }
+    }
     if (lights.isEmpty()) Text("No lights configured", color = TextMuted)
-    lights.forEach { LightCard(it, vm) }
+
+    // One tab per group (in the order they first appear), "Other" for lights in no group, and "All" last.
+    val groups = lights.map { it.group }.filter { it.isNotBlank() }.distinct()
+    val loose = lights.filter { it.group.isBlank() }
+    val tabs = groups + (if (loose.isNotEmpty() && groups.isNotEmpty()) listOf(TAB_OTHER) else emptyList()) + TAB_ALL
+    var picked by rememberSaveable { mutableStateOf<String?>(null) }
+    val current = picked?.takeIf { it in tabs } ?: tabs.first()
+
+    if (lights.isNotEmpty()) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            tabs.forEach { t ->
+                FilterChip(
+                    selected = t == current,
+                    onClick = { picked = t },
+                    modifier = Modifier.height(48.dp),
+                    label = {
+                        Text(
+                            when (t) { TAB_ALL -> "All"; TAB_OTHER -> "Other"; else -> t },
+                            fontSize = 16.sp,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    when (current) {
+        TAB_ALL -> {
+            GroupHeader("All lights", lights, { vm.setAllLights(on = it) }, { vm.setAllLights(brightness = it) })
+            lights.forEach { LightCard(it, vm) { moving = it } }
+        }
+        TAB_OTHER -> loose.forEach { LightCard(it, vm) { moving = it } }
+        else -> {
+            val members = lights.filter { it.group == current }
+            GroupHeader(current, members, { vm.setGroup(current, on = it) }, { vm.setGroup(current, brightness = it) })
+            members.forEach { LightCard(it, vm) { moving = it } }
+        }
+    }
+
+    moving?.let { m ->
+        MoveLightDialog(m, groups, onDismiss = { moving = null }) { g ->
+            vm.setLightGroup(m.id, g)
+            moving = null
+        }
+    }
+}
+
+// Tab keys that can't clash with a group name someone types.
+private const val TAB_ALL = "\u0001all"
+private const val TAB_OTHER = "\u0001other"
+
+/** Title with an on/off switch and brightness slider for all the lights shown under it. */
+@Composable
+private fun GroupHeader(
+    title: String,
+    members: List<LightState>,
+    onSwitch: (Boolean) -> Unit,
+    onBrightness: (Int) -> Unit,
+) {
+    val live = members.filter { it.online }
+    val anyOn = live.any { it.on }
+    val avg = live.filter { it.on }.map { it.brightness }.average().takeIf { !it.isNaN() }?.toFloat() ?: 100f
+    var dragging by remember(avg) { mutableFloatStateOf(avg) }
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
+                Text(
+                    "${members.size} light${if (members.size == 1) "" else "s"}  ·  ${live.count { it.on }} on",
+                    color = TextMuted,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Switch(checked = anyOn, enabled = live.isNotEmpty(), onCheckedChange = onSwitch)
+        }
+        if (anyOn) {
+            Slider(
+                value = dragging,
+                onValueChange = { dragging = it },
+                onValueChangeFinished = { onBrightness(dragging.toInt()) },
+                valueRange = 1f..100f,
+            )
+        }
+    }
+}
+
+/** The group a typed name means: an existing group if it matches one (ignoring case), else the new name. */
+private fun resolveGroup(typed: String, chosen: String, existing: List<String>): String {
+    val t = typed.trim()
+    return if (t.isBlank()) chosen else existing.firstOrNull { it.equals(t, ignoreCase = true) } ?: t
+}
+
+/** Pick one of the existing groups, none, or type a new one. */
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun GroupChoice(
+    groups: List<String>,
+    chosen: String,
+    typed: String,
+    onChoose: (String) -> Unit,
+    onType: (String) -> Unit,
+) {
+    Text("Group", style = MaterialTheme.typography.titleSmall)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = chosen.isBlank() && typed.isBlank(), onClick = { onChoose("") }, label = { Text("None") })
+        groups.forEach { g ->
+            FilterChip(selected = typed.isBlank() && chosen == g, onClick = { onChoose(g) }, label = { Text(g) })
+        }
+    }
+    OutlinedTextField(typed, onType, singleLine = true, label = { Text("Or a new group") })
+}
+
+@Composable
+private fun MoveLightDialog(light: LightState, groups: List<String>, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+    var chosen by remember { mutableStateOf(light.group) }
+    var typed by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Group for ${light.name}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                GroupChoice(groups, chosen, typed, onChoose = { chosen = it; typed = "" }, onType = { typed = it })
+            }
+        },
+        confirmButton = { TextButton(onClick = { onPick(resolveGroup(typed, chosen, groups)) }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun AddLightDialog(vm: HomeViewModel) {
+    val s by vm.addLight.collectAsState()
+    val ui by vm.ui.collectAsState()
+    if (!s.open) return
+    val groups = ui.home?.lights.orEmpty().map { it.group }.filter { it.isNotBlank() }.distinct()
+    var picked by remember { mutableStateOf<FoundLight?>(null) }
+    var name by remember { mutableStateOf("") }
+    var chosen by remember { mutableStateOf("") }
+    var typed by remember { mutableStateOf("") }
+    LaunchedEffect(s.found) { if (picked !in s.found) picked = null }
+    AlertDialog(
+        onDismissRequest = vm::closeAddLight,
+        title = { Text("Add a light") },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                when {
+                    s.scanning -> {
+                        Text("Looking for lights…", color = TextMuted)
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    s.found.isEmpty() -> Text(
+                        "No new lights found. Plug the light in, add it in the Govee Home app, " +
+                            "switch on LAN Control for it there, then search again.",
+                        color = TextMuted,
+                    )
+                    else -> {
+                        Text("Tap a light and it will flash, so you know which one it is", color = TextMuted, style = MaterialTheme.typography.bodyMedium)
+                        s.found.forEach { f ->
+                            FilterChip(
+                                selected = picked == f,
+                                onClick = {
+                                    picked = f
+                                    vm.identifyLight(f) // flash it, so you can see which bulb this is
+                                },
+                                label = { Text("Govee ${f.model}  ·  ${f.ip}") },
+                            )
+                        }
+                        if (picked != null) {
+                            OutlinedTextField(
+                                name, { name = it }, singleLine = true,
+                                label = { Text("Name, e.g. Desk lamp") },
+                            )
+                            GroupChoice(groups, chosen, typed, onChoose = { chosen = it; typed = "" }, onType = { typed = it })
+                        }
+                    }
+                }
+                s.error?.let { Text(it, color = Bad, style = MaterialTheme.typography.bodyMedium) }
+            }
+        },
+        confirmButton = {
+            val p = picked
+            if (p != null && name.isNotBlank()) {
+                TextButton(onClick = { vm.addLight(name, p, resolveGroup(typed, chosen, groups)) }) { Text("Add") }
+            } else {
+                TextButton(onClick = vm::scanLights, enabled = !s.scanning) { Text("Search again") }
+            }
+        },
+        dismissButton = { TextButton(onClick = vm::closeAddLight) { Text("Cancel") } },
+    )
 }
 
 @Composable
 private fun panelColors() = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
 
 @Composable
-private fun LightCard(light: LightState, vm: HomeViewModel) {
+private fun LightCard(light: LightState, vm: HomeViewModel, onGroup: () -> Unit) {
     var dragging by remember(light.brightness) { mutableFloatStateOf(light.brightness.toFloat()) }
     Card(colors = panelColors(), shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -256,6 +454,8 @@ private fun LightCard(light: LightState, vm: HomeViewModel) {
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
+                TextButton(onClick = onGroup) { Text("Group", color = TextMuted) }
+                Spacer(Modifier.width(6.dp))
                 Switch(checked = light.on, enabled = light.online, onCheckedChange = { vm.setLight(light.id, on = it) })
             }
             if (light.on && light.online) {
@@ -380,7 +580,6 @@ private fun SettingsDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(text, { text = it }, singleLine = true, label = { Text("Home bridge address") })
-                Text("e.g. http://192.168.1.50:8000", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
                 Text("Dock mode after", style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -388,11 +587,6 @@ private fun SettingsDialog(
                         FilterChip(selected = idle == minutes, onClick = { idle = minutes }, label = { Text(label) })
                     }
                 }
-                Text(
-                    "A big dimmed clock after this long without a touch. Touch it to wake.",
-                    color = TextMuted,
-                    style = MaterialTheme.typography.bodySmall,
-                )
             }
         },
         confirmButton = { TextButton(onClick = { onSave(text, idle) }) { Text("Save") } },

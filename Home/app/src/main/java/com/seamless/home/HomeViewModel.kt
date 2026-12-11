@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.seamless.home.data.FoundLight
 import com.seamless.home.data.HomeApi
 import com.seamless.home.data.HomeState
 import com.seamless.home.data.MapLayout
@@ -42,6 +43,14 @@ data class VacuumUi(
     val error: String? = null,
 )
 
+/** State of the "Add a light" dialog. */
+data class AddLightUi(
+    val open: Boolean = false,
+    val scanning: Boolean = false,
+    val found: List<FoundLight> = emptyList(),
+    val error: String? = null,
+)
+
 class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("home", Context.MODE_PRIVATE)
 
@@ -50,6 +59,9 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _vacuumUi = MutableStateFlow(VacuumUi())
     val vacuumUi: StateFlow<VacuumUi> = _vacuumUi.asStateFlow()
+
+    private val _addLight = MutableStateFlow(AddLightUi())
+    val addLight: StateFlow<AddLightUi> = _addLight.asStateFlow()
 
     private val _dock = MutableStateFlow(false)
 
@@ -108,6 +120,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private fun showDock() {
         // Dialogs float above the dock screen, so close the one that could be open.
         closeVacuumScreen()
+        closeAddLight()
         _dock.value = true
     }
 
@@ -167,6 +180,93 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             })
         }
         act { api.setLight(id, on, brightness, color) }
+    }
+
+    // --- groups ----------------------------------------------------------------------------------
+
+    /** Switch a whole group, or set its brightness. Shows the change at once; the next refresh confirms it. */
+    fun setGroup(group: String, on: Boolean? = null, brightness: Int? = null) {
+        _ui.update { s ->
+            s.copy(home = s.home?.let { h ->
+                h.copy(lights = h.lights.map {
+                    if (it.group != group) it
+                    else it.copy(on = on ?: it.on, brightness = brightness ?: it.brightness)
+                })
+            })
+        }
+        act { api.setGroup(group, on, brightness) }
+    }
+
+    /** Switch every light, or set all their brightness. */
+    fun setAllLights(on: Boolean? = null, brightness: Int? = null) {
+        _ui.update { s ->
+            s.copy(home = s.home?.let { h ->
+                h.copy(lights = h.lights.map { it.copy(on = on ?: it.on, brightness = brightness ?: it.brightness) })
+            })
+        }
+        act { api.setAllLights(on, brightness) }
+    }
+
+    fun setLightGroup(id: String, group: String) {
+        val clean = group.trim()
+        _ui.update { s ->
+            s.copy(home = s.home?.let { h ->
+                h.copy(lights = h.lights.map { if (it.id == id) it.copy(group = clean) else it })
+            })
+        }
+        act { api.setLightGroup(id, clean) }
+    }
+
+    // --- adding a light --------------------------------------------------------------------------
+
+    fun openAddLight() {
+        _addLight.value = AddLightUi(open = true)
+        scanLights()
+    }
+
+    fun closeAddLight() {
+        _addLight.value = AddLightUi()
+    }
+
+    fun scanLights() {
+        _addLight.update { it.copy(scanning = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val found = api.discoverLights()
+                _addLight.update { it.copy(scanning = false, found = found) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _addLight.update { it.copy(scanning = false, error = e.message ?: "Couldn't search for lights") }
+            }
+        }
+    }
+
+    /** Flash the bulb; a failure here isn't worth telling anyone about. */
+    fun identifyLight(light: FoundLight) {
+        viewModelScope.launch {
+            try {
+                api.identifyLight(light)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun addLight(name: String, light: FoundLight, group: String) {
+        viewModelScope.launch {
+            try {
+                api.addLight(name.trim(), light, group.trim())
+                closeAddLight()
+                _ui.update { it.copy(notice = "Added ${name.trim()}") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _addLight.update { it.copy(error = e.message ?: "Couldn't add the light") }
+            }
+            refresh()
+        }
     }
 
     fun vacuum(action: String) = act { api.vacuum(action) }

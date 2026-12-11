@@ -109,6 +109,37 @@ class GoveeLanHub:
                 self._last_scan = time.monotonic()
             return dict(self.found)
 
+    async def discover(self, wait: float = 3.0) -> dict[str, dict]:
+        """Scan now (ignoring the rescan throttle), for the "add a light" screen."""
+        async with self._scan_lock:
+            found = await self.scan(wait)
+            self._last_scan = time.monotonic()
+            return found
+
+    async def blink(self, ip: str, times: int = 3) -> None:
+        """Flash a bulb so you can see which one it is, then put it back as it was."""
+        prev = await self.request_status(ip) or {}
+        was_on = bool(prev.get("onOff"))
+        self.send_command(ip, "turn", {"value": 1})
+        self.send_command(ip, "brightness", {"value": 100})
+        await asyncio.sleep(0.5)
+        for _ in range(times):
+            self.send_command(ip, "turn", {"value": 0})
+            await asyncio.sleep(0.4)
+            self.send_command(ip, "turn", {"value": 1})
+            await asyncio.sleep(0.4)
+        if prev:
+            # Restore brightness and colour while it's on, then the on/off state last.
+            self.send_command(ip, "brightness", {"value": max(1, int(prev.get("brightness", 100)))})
+            kelvin = int(prev.get("colorTemInKelvin", 0))
+            color = prev.get("color")
+            if kelvin:
+                self.send_command(ip, "colorwc", {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": kelvin})
+            elif color:
+                self.send_command(ip, "colorwc", {"color": color, "colorTemInKelvin": 0})
+        if not was_on:
+            self.send_command(ip, "turn", {"value": 0})
+
     def send_command(self, ip: str, cmd: str, data: dict) -> None:
         self._send({"cmd": cmd, "data": data}, (ip, CONTROL_PORT))
 

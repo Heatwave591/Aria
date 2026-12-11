@@ -16,7 +16,12 @@ data class LightState(
     val on: Boolean,
     val brightness: Int,
     val color: Rgb,
+    /** The group it belongs to ("Living room", "Bar"), or empty for none. */
+    val group: String = "",
 )
+
+/** How the bridge addresses a group: the name in lower case with dashes. */
+fun groupId(name: String) = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
 
 /** API strings: suction quiet|balanced|turbo|max|max_plus, water low|medium|high, mode vacuum|vac_and_mop|mop. */
 data class VacuumSettings(val suction: String? = null, val water: String? = null, val mode: String? = null)
@@ -30,6 +35,9 @@ data class VacuumState(
     val settings: VacuumSettings = VacuumSettings(),
     val charging: Boolean = false,
 )
+
+/** A light the bridge can see on the network but that isn't on the dashboard yet. */
+data class FoundLight(val device: String, val ip: String, val model: String)
 
 data class Room(val id: Int, val name: String)
 
@@ -71,6 +79,45 @@ class HomeApi(baseUrl: String) {
             color?.let { put("color", JSONObject().put("r", it.r).put("g", it.g).put("b", it.b)) }
         }
         text("POST", "/api/lights/$id", body.toString())
+    }
+
+    /** Govee lights on the network that aren't on the dashboard yet. */
+    suspend fun discoverLights(): List<FoundLight> =
+        JSONArray(text("GET", "/api/lights/discover")).mapObjects {
+            FoundLight(it.getString("device"), it.getString("ip"), it.optString("model", "?"))
+        }
+
+    /** Flashes the bulb so you can see which one it is. */
+    suspend fun identifyLight(light: FoundLight) {
+        text("POST", "/api/lights/identify", JSONObject().put("ip", light.ip).toString())
+    }
+
+    suspend fun addLight(name: String, light: FoundLight, group: String) {
+        val body = JSONObject().put("name", name).put("device", light.device).put("ip", light.ip).put("group", group)
+        text("POST", "/api/lights", body.toString())
+    }
+
+    /** Moves a light to a group; an empty name takes it out of its group. */
+    suspend fun setLightGroup(id: String, group: String) {
+        text("POST", "/api/lights/$id/group", JSONObject().put("group", group).toString())
+    }
+
+    /** Sets every light at once. */
+    suspend fun setAllLights(on: Boolean? = null, brightness: Int? = null) {
+        val body = JSONObject().apply {
+            on?.let { put("on", it) }
+            brightness?.let { put("brightness", it) }
+        }
+        text("POST", "/api/lights-all", body.toString())
+    }
+
+    /** Sets every light in a group at once. */
+    suspend fun setGroup(group: String, on: Boolean? = null, brightness: Int? = null) {
+        val body = JSONObject().apply {
+            on?.let { put("on", it) }
+            brightness?.let { put("brightness", it) }
+        }
+        text("POST", "/api/groups/${groupId(group)}", body.toString())
     }
 
     suspend fun vacuum(action: String) {
@@ -180,6 +227,7 @@ class HomeApi(baseUrl: String) {
                 on = l.getBoolean("on"),
                 brightness = l.getInt("brightness"),
                 color = Rgb(c.getInt("r"), c.getInt("g"), c.getInt("b")),
+                group = l.optString("group", ""),
             )
         }
         val v = o.getJSONObject("vacuum")
