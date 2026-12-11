@@ -84,4 +84,4 @@ Tell Claude the Pi is working. The next steps are:
 3. Set up the `home-dashboard` systemd service so it starts at boot and restarts if it crashes.
 4. Find the Govee bulb's IP with `python -m app.scan` and put it in `config.json`.
 5. Point the Aria app on the tablet at `http://<pi-ip>:8000`.
-6. Install Tailscale so you can reach it from India.
+6. Install Tailscale so you can reach it when you are away from home.
