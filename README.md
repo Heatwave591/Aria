@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/banner.png" alt="Aria: one screen for the whole home" width="720"></p>
+
 # Aria
 
 One screen for your Govee lights and Roborock. Architecture:
