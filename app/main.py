@@ -6,12 +6,13 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.devices.base import VACUUM_ACTIONS, CleanMode, Suction, Water
 from app.devices.govee import GoveeLanHub, GoveeLight
@@ -19,6 +20,8 @@ from app.devices.mock import MockLight, MockVacuum
 from app.devices.roborock import RoborockVacuum
 from app.groups import GroupStore, group_id
 from app.presets import PresetStore, _slug
+from app.routines import RoutineStore, due_stamp
+from app.scenes import SceneStore
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("HOME_CONFIG", ROOT / "config.json"))
@@ -26,6 +29,8 @@ PRESETS_PATH = Path(os.environ.get("HOME_PRESETS", ROOT / "data" / "presets.json
 # Lights added from the app. Kept apart from config.json so a redeploy never loses them.
 LIGHTS_PATH = Path(os.environ.get("HOME_LIGHTS", ROOT / "data" / "lights.json"))
 GROUPS_PATH = Path(os.environ.get("HOME_GROUPS", ROOT / "data" / "groups.json"))
+SCENES_PATH = Path(os.environ.get("HOME_SCENES", ROOT / "data" / "scenes.json"))
+ROUTINES_PATH = Path(os.environ.get("HOME_ROUTINES", ROOT / "data" / "routines.json"))
 
 log = logging.getLogger("uvicorn.error")
 _VACUUM_UNAVAILABLE = {"online": False, "status": "unavailable", "charging": False, "battery": 0, "settings": {}}
@@ -75,18 +80,65 @@ class IdentifyIn(BaseModel):
     ip: str = Field(min_length=7, max_length=15)
 
 
+class SceneAction(BaseModel):
+    """One step of a scene: set a light (or "all"), run a vacuum action, or run a saved clean preset."""
+
+    light: Optional[str] = None
+    on: Optional[bool] = None
+    brightness: Optional[int] = Field(default=None, ge=1, le=100)
+    color: Optional[Color] = None
+    kelvin: Optional[int] = Field(default=None, ge=2000, le=9000)
+    vacuum: Optional[str] = None
+    preset: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _one_target(self):
+        if sum(x is not None for x in (self.light, self.vacuum, self.preset)) != 1:
+            raise ValueError("Each step must set a light, a vacuum action or a clean preset")
+        return self
+
+
+class SceneIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    icon: str = Field(default="", max_length=8)
+    actions: list[SceneAction] = Field(min_length=1, max_length=60)
+
+
+class RoutineIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")  # 24 h, the Pi's local time
+    days: list[int] = Field(min_length=1, max_length=7)  # Monday = 0 ... Sunday = 6
+    scene: str = Field(min_length=1, max_length=80)
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def _days_ok(self):
+        if any(d < 0 or d > 6 for d in self.days):
+            raise ValueError("Days are 0 (Monday) to 6 (Sunday)")
+        self.days = sorted(set(self.days))
+        return self
+
+
 class Home:
     def __init__(self, config: dict):
         self.config = config
         self.hub = GoveeLanHub()
         self.lights: dict = {}
         self.vacuum = None
-        self.scenes: list = config.get("scenes", [])
+        self.scene_store = SceneStore(SCENES_PATH, config.get("scenes", []))
+        self.routines = RoutineStore(ROUTINES_PATH)
+        self._routine_task: Optional[asyncio.Task] = None
+        self._mop_task: Optional[asyncio.Task] = None  # the kitchen mop that follows a vacuum pass
+        self.mop_poll_seconds = 20.0
         self.presets = PresetStore(PRESETS_PATH)
         self.added_lights = PresetStore(LIGHTS_PATH)
         self.groups = GroupStore(GROUPS_PATH)
         self._vac_state: Optional[dict] = None
         self._vac_task: Optional[asyncio.Task] = None
+
+    @property
+    def scenes(self) -> list:
+        return self.scene_store.all()
 
     def group_of(self, light_id: str) -> str:
         """The group a light is in: the one set from the app, else the one in config.json, else none."""
@@ -127,6 +179,33 @@ class Home:
             self.vacuum = RoborockVacuum(name, token, vcfg.get("device_name"), vcfg.get("room_names"))
         else:
             raise ValueError(f"Unknown vacuum type: {vcfg['type']!r}")
+        self._routine_task = asyncio.create_task(self._routine_loop())
+
+    async def _routine_loop(self) -> None:
+        """Every few seconds, run any routine whose time has come."""
+        while True:
+            try:
+                now = datetime.now()
+                for r in self.routines.all():
+                    stamp = due_stamp(r, now)
+                    if stamp:
+                        # Mark it first, so a slow scene can't be started a second time.
+                        self.routines.mark_run(r["id"], stamp)
+                        asyncio.create_task(self._run_routine(r))
+            except Exception:
+                log.exception("Routine check failed")
+            await asyncio.sleep(15)
+
+    async def _run_routine(self, routine: dict) -> None:
+        scene = next((s for s in self.scenes if s["id"] == routine["scene"]), None)
+        if scene is None:
+            log.warning("Routine %r skipped: scene %r no longer exists", routine["name"], routine["scene"])
+            return
+        log.info("Running routine %r (scene %r)", routine["name"], scene["name"])
+        try:
+            await self.run_scene(scene)
+        except Exception as e:  # one device failing shouldn't be fatal; it's logged for later
+            log.warning("Routine %r: %s", routine["name"], getattr(e, "detail", e))
 
     async def _refresh_vacuum(self) -> None:
         try:
@@ -157,8 +236,9 @@ class Home:
         }
 
     async def stop(self) -> None:
-        if self._vac_task is not None:
-            self._vac_task.cancel()
+        for task in (self._vac_task, self._routine_task, self._mop_task):
+            if task is not None:
+                task.cancel()
         self.hub.stop()
         close = getattr(self.vacuum, "close", None)
         if close:
@@ -170,6 +250,59 @@ class Home:
         if r.suction or r.water or r.mode:
             await self.vacuum.set_settings(r.suction, r.water, r.mode)
         await self.vacuum.clean_rooms(r.rooms)
+
+    def cancel_pending_mop(self) -> bool:
+        task, self._mop_task = self._mop_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        return False
+
+    async def run_cleaning(self, rooms: Optional[list[int]], mop: bool) -> dict:
+        """Vacuum the rooms (None = every room), or "vacuum and mop" them.
+
+        Mopping only ever happens in the kitchen. When a mop run includes other rooms they are
+        vacuumed first, and the kitchen is vacuumed and mopped after the robot is back on its dock
+        (it can only hold one mode per run). Returns {"vacuuming": [...], "mopping": [...], "later": bool}.
+        """
+        known = {r["id"]: r["name"] for r in await self.vacuum.rooms()}
+        ids = list(known) if rooms is None else rooms
+        unknown = [i for i in ids if i not in known]
+        if unknown:
+            raise RuntimeError(f"Unknown room id(s): {unknown}")
+        kitchen = next((i for i, n in known.items() if "kitchen" in n.lower()), None)
+        wet = [i for i in ids if mop and i == kitchen]
+        dry = [i for i in ids if i not in wet]
+        self.cancel_pending_mop()  # a new run replaces the old plan
+        if dry:
+            await self.clean(CleanRequest(rooms=dry, mode="vacuum"))
+            if wet:
+                self._mop_task = asyncio.create_task(self._mop_when_done(wet))
+        else:
+            await self.clean(CleanRequest(rooms=wet, mode="vac_and_mop"))
+        return {"vacuuming": [known[i] for i in dry], "mopping": [known[i] for i in wet], "later": bool(dry and wet)}
+
+    async def _mop_when_done(self, rooms: list[int]) -> None:
+        """Wait for the vacuum pass to start and finish (robot back on the dock), then mop."""
+        try:
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            started = False
+            while loop.time() - t0 < 3 * 3600:
+                await asyncio.sleep(self.mop_poll_seconds)
+                status = (await self.vacuum.state()).get("status")
+                if status in ("cleaning", "returning", "paused"):
+                    started = True
+                elif status == "docked" and started:
+                    await self.clean(CleanRequest(rooms=rooms, mode="vac_and_mop"))
+                    return
+                elif not started and loop.time() - t0 > 300:
+                    log.warning("Mop run cancelled: the vacuum pass never started")
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Kitchen mop after the vacuum pass failed")
 
     async def run_scene(self, scene: dict) -> None:
         jobs = []
@@ -353,10 +486,26 @@ async def vacuum_clean(body: CleanRequest):
     return await home.vacuum.state()
 
 
+class RunIn(BaseModel):
+    rooms: Optional[list[int]] = Field(default=None, max_length=32)  # omitted = every room
+    mop: bool = False
+
+
+@app.post("/api/vacuum/run")
+async def vacuum_run(body: RunIn):
+    """Vacuum rooms (or mop: kitchen only, see Home.run_cleaning). Used by the command-line client."""
+    if body.rooms is not None and not body.rooms:
+        raise HTTPException(422, "Pick at least one room")
+    plan = await _vacuum(home.run_cleaning(body.rooms, body.mop))
+    return {**plan, "state": await home.vacuum.state()}
+
+
 @app.post("/api/vacuum/{action}")
 async def vacuum_command(action: str):
     if action not in VACUUM_ACTIONS:
         raise HTTPException(400, f"Action must be one of {VACUUM_ACTIONS}")
+    if action in ("dock", "pause"):
+        home.cancel_pending_mop()  # don't start a mop after the user stopped the robot
     await _vacuum(home.vacuum.command(action))
     return await home.vacuum.state()
 
@@ -390,7 +539,69 @@ async def run_preset(preset_id: str):
     return await home.vacuum.state()
 
 
-# --- scenes / health ----------------------------------------------------------------------------
+# --- scenes -------------------------------------------------------------------------------------
+
+
+def _scene_from(body: SceneIn) -> dict:
+    """Turn the request into a stored scene, rejecting lights, vacuum actions or presets that don't exist."""
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, "Give the scene a name")
+    for a in body.actions:
+        if a.light is not None and a.light != "all" and a.light not in home.lights:
+            raise HTTPException(422, f"Unknown light {a.light!r}")
+        if a.vacuum is not None and a.vacuum not in VACUUM_ACTIONS:
+            raise HTTPException(422, f"Unknown vacuum action {a.vacuum!r}")
+        if a.preset is not None and home.presets.get(a.preset) is None:
+            raise HTTPException(422, f"Unknown clean preset {a.preset!r}")
+    return {"name": name, "icon": body.icon.strip(), "actions": [a.model_dump(exclude_none=True) for a in body.actions]}
+
+
+@app.get("/api/scenes")
+async def list_scenes():
+    """Every scene with its steps (the dashboard's /api/state only carries names and icons)."""
+    return home.scenes
+
+
+@app.get("/api/scenes/capture")
+async def capture_scene():
+    """The lights exactly as they are right now, as scene steps: the start of "save this look"."""
+    states = await asyncio.gather(*(l.state() for l in home.lights.values()))
+    actions = []
+    for s in states:
+        if not s.get("online", True):
+            continue  # its state isn't known
+        step = {"light": s["id"], "on": s["on"]}
+        if s["on"]:
+            step["brightness"] = s["brightness"]
+            if s.get("kelvin"):
+                step["kelvin"] = s["kelvin"]
+            else:
+                step["color"] = s["color"]
+        actions.append(step)
+    return actions
+
+
+@app.post("/api/scenes", status_code=201)
+async def create_scene(body: SceneIn):
+    return home.scene_store.add(_scene_from(body))
+
+
+@app.put("/api/scenes/{scene_id}")
+async def update_scene(scene_id: str, body: SceneIn):
+    scene = home.scene_store.replace(scene_id, _scene_from(body))
+    if scene is None:
+        raise HTTPException(404, "Unknown scene")
+    return scene
+
+
+@app.delete("/api/scenes/{scene_id}", status_code=204)
+async def delete_scene(scene_id: str):
+    users = [r["name"] for r in home.routines.all() if r.get("scene") == scene_id]
+    if users:
+        raise HTTPException(409, f"Used by the routine {users[0]!r}; delete or change that first")
+    if not home.scene_store.delete(scene_id):
+        raise HTTPException(404, "Unknown scene")
 
 
 @app.post("/api/scenes/{scene_id}")
@@ -400,6 +611,45 @@ async def run_scene(scene_id: str):
         raise HTTPException(404, "Unknown scene")
     await home.run_scene(scene)
     return {"ok": True}
+
+
+# --- routines -----------------------------------------------------------------------------------
+
+
+def _routine_from(body: RoutineIn) -> dict:
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, "Give the routine a name")
+    if not any(s["id"] == body.scene for s in home.scenes):
+        raise HTTPException(422, "That scene doesn't exist")
+    return {"name": name, "enabled": body.enabled, "time": body.time, "days": body.days, "scene": body.scene}
+
+
+@app.get("/api/routines")
+async def list_routines():
+    return home.routines.all()
+
+
+@app.post("/api/routines", status_code=201)
+async def create_routine(body: RoutineIn):
+    return home.routines.add(_routine_from(body))
+
+
+@app.put("/api/routines/{routine_id}")
+async def update_routine(routine_id: str, body: RoutineIn):
+    routine = home.routines.replace(routine_id, _routine_from(body))
+    if routine is None:
+        raise HTTPException(404, "Unknown routine")
+    return routine
+
+
+@app.delete("/api/routines/{routine_id}", status_code=204)
+async def delete_routine(routine_id: str):
+    if not home.routines.delete(routine_id):
+        raise HTTPException(404, "Unknown routine")
+
+
+# --- health -------------------------------------------------------------------------------------
 
 
 @app.get("/api/health")

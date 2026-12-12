@@ -10,6 +10,9 @@ import com.seamless.home.data.HomeState
 import com.seamless.home.data.MapLayout
 import com.seamless.home.data.Rgb
 import com.seamless.home.data.Room
+import com.seamless.home.data.Routine
+import com.seamless.home.data.SceneFull
+import com.seamless.home.data.SceneStep
 import com.seamless.home.data.VacuumSettings
 import com.seamless.home.media.NowPlayingMonitor
 import kotlinx.coroutines.CancellationException
@@ -43,6 +46,32 @@ data class VacuumUi(
     val error: String? = null,
 )
 
+/** A scene being created or edited ([id] is null for a new one). */
+data class SceneEditorUi(val id: String?, val name: String, val icon: String, val steps: List<SceneStep>)
+
+/** State of the "Scenes" list and the scene editor. */
+data class ScenesUi(
+    /** The list of scenes (with Edit and Delete) is showing. */
+    val open: Boolean = false,
+    val scenes: List<SceneFull> = emptyList(),
+    val loading: Boolean = false,
+    val editor: SceneEditorUi? = null,
+    /** True while a new scene's starting point (the lights as they are now) is being fetched. */
+    val preparing: Boolean = false,
+    val error: String? = null,
+    val editorError: String? = null,
+)
+
+/** State of the "Routines" list; [editing] is the routine being edited (id empty = a new one). */
+data class RoutinesUi(
+    val open: Boolean = false,
+    val routines: List<Routine> = emptyList(),
+    val loading: Boolean = false,
+    val editing: Routine? = null,
+    val error: String? = null,
+    val editorError: String? = null,
+)
+
 /** State of the "Add a light" dialog. */
 data class AddLightUi(
     val open: Boolean = false,
@@ -62,6 +91,12 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _addLight = MutableStateFlow(AddLightUi())
     val addLight: StateFlow<AddLightUi> = _addLight.asStateFlow()
+
+    private val _scenesUi = MutableStateFlow(ScenesUi())
+    val scenesUi: StateFlow<ScenesUi> = _scenesUi.asStateFlow()
+
+    private val _routinesUi = MutableStateFlow(RoutinesUi())
+    val routinesUi: StateFlow<RoutinesUi> = _routinesUi.asStateFlow()
 
     private val _dock = MutableStateFlow(false)
 
@@ -121,6 +156,8 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         // Dialogs float above the dock screen, so close the one that could be open.
         closeVacuumScreen()
         closeAddLight()
+        closeScenes()
+        closeRoutines()
         _dock.value = true
     }
 
@@ -180,6 +217,164 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             })
         }
         act { api.setLight(id, on, brightness, color) }
+    }
+
+    // --- scenes you can create and edit ----------------------------------------------------------
+
+    fun openScenes() {
+        _scenesUi.update { it.copy(open = true, error = null) }
+        loadScenes()
+    }
+
+    /** Closes the list and any editor that is open. */
+    fun closeScenes() {
+        _scenesUi.value = ScenesUi()
+    }
+
+    private fun loadScenes() {
+        _scenesUi.update { it.copy(loading = true) }
+        viewModelScope.launch {
+            try {
+                val scenes = api.scenes()
+                _scenesUi.update { it.copy(scenes = scenes, loading = false, error = null) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _scenesUi.update { it.copy(loading = false, error = e.message ?: "Couldn't load the scenes") }
+            }
+        }
+    }
+
+    /** Starts a new scene from the lights as they are right now. */
+    fun newScene() {
+        _scenesUi.update { it.copy(preparing = true, error = null) }
+        viewModelScope.launch {
+            val steps = try {
+                api.captureScene()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emptyList()
+            }
+            _scenesUi.update {
+                it.copy(preparing = false, editorError = null, editor = SceneEditorUi(null, "", "", steps))
+            }
+        }
+    }
+
+    fun editScene(scene: SceneFull) {
+        _scenesUi.update { it.copy(editorError = null, editor = SceneEditorUi(scene.id, scene.name, scene.icon, scene.steps)) }
+    }
+
+    fun closeSceneEditor() {
+        _scenesUi.update { it.copy(editor = null, editorError = null) }
+    }
+
+    fun saveScene(id: String?, name: String, icon: String, steps: List<SceneStep>) {
+        viewModelScope.launch {
+            try {
+                api.saveScene(id, name.trim(), icon.trim(), steps)
+                _scenesUi.update { it.copy(editor = null, editorError = null) }
+                _ui.update { it.copy(notice = "Saved ${name.trim()}") }
+                if (_scenesUi.value.open) loadScenes()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _scenesUi.update { it.copy(editorError = e.message ?: "Couldn't save the scene") }
+            }
+            refresh()
+        }
+    }
+
+    fun deleteScene(id: String) {
+        viewModelScope.launch {
+            try {
+                api.deleteScene(id)
+                loadScenes()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _scenesUi.update { it.copy(error = e.message ?: "Couldn't delete the scene") }
+            }
+            refresh()
+        }
+    }
+
+    // --- routines --------------------------------------------------------------------------------
+
+    fun openRoutines() {
+        _routinesUi.update { it.copy(open = true, error = null) }
+        loadRoutines()
+    }
+
+    fun closeRoutines() {
+        _routinesUi.value = RoutinesUi()
+    }
+
+    private fun loadRoutines() {
+        _routinesUi.update { it.copy(loading = true) }
+        viewModelScope.launch {
+            try {
+                val routines = api.routines()
+                _routinesUi.update { it.copy(routines = routines, loading = false, error = null) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _routinesUi.update { it.copy(loading = false, error = e.message ?: "Couldn't load the routines") }
+            }
+        }
+    }
+
+    /** Opens the routine editor; pass null for a new routine. */
+    fun editRoutine(routine: Routine?) {
+        val start = routine ?: Routine("", "", true, "07:00", listOf(0, 1, 2, 3, 4, 5, 6), "")
+        _routinesUi.update { it.copy(editing = start, editorError = null) }
+    }
+
+    fun closeRoutineEditor() {
+        _routinesUi.update { it.copy(editing = null, editorError = null) }
+    }
+
+    fun saveRoutine(r: Routine) {
+        viewModelScope.launch {
+            try {
+                api.saveRoutine(r.id.ifBlank { null }, r.name.trim(), r.time, r.days, r.scene, r.enabled)
+                _routinesUi.update { it.copy(editing = null, editorError = null) }
+                loadRoutines()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _routinesUi.update { it.copy(editorError = e.message ?: "Couldn't save the routine") }
+            }
+        }
+    }
+
+    fun setRoutineEnabled(r: Routine, enabled: Boolean) {
+        // Show the switch moving at once, then save.
+        _routinesUi.update { s -> s.copy(routines = s.routines.map { if (it.id == r.id) it.copy(enabled = enabled) else it }) }
+        viewModelScope.launch {
+            try {
+                api.saveRoutine(r.id, r.name, r.time, r.days, r.scene, enabled)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _routinesUi.update { it.copy(error = e.message ?: "Couldn't change the routine") }
+            }
+            loadRoutines()
+        }
+    }
+
+    fun deleteRoutine(id: String) {
+        viewModelScope.launch {
+            try {
+                api.deleteRoutine(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _routinesUi.update { it.copy(error = e.message ?: "Couldn't delete the routine") }
+            }
+            loadRoutines()
+        }
     }
 
     // --- groups ----------------------------------------------------------------------------------

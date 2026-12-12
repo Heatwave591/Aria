@@ -18,6 +18,32 @@ data class LightState(
     val color: Rgb,
     /** The group it belongs to ("Living room", "Bar"), or empty for none. */
     val group: String = "",
+    /** White colour temperature, or 0 when the light is showing an RGB colour. */
+    val kelvin: Int = 0,
+)
+
+/** One step of a scene. Exactly one of [light] (a light id, or "all"), [vacuum] or [preset] is set. */
+data class SceneStep(
+    val light: String? = null,
+    val on: Boolean? = null,
+    val brightness: Int? = null,
+    val color: Rgb? = null,
+    val kelvin: Int? = null,
+    val vacuum: String? = null,
+    val preset: String? = null,
+)
+
+/** A scene with everything it does (the dashboard's [Scene] only has the name and icon). */
+data class SceneFull(val id: String, val name: String, val icon: String, val steps: List<SceneStep>)
+
+/** Runs [scene] at [time] (24 h, "07:30") on [days] (Monday = 0 ... Sunday = 6). */
+data class Routine(
+    val id: String,
+    val name: String,
+    val enabled: Boolean,
+    val time: String,
+    val days: List<Int>,
+    val scene: String,
 )
 
 /** How the bridge addresses a group: the name in lower case with dashes. */
@@ -128,6 +154,80 @@ class HomeApi(baseUrl: String) {
         text("POST", "/api/scenes/$id")
     }
 
+    // --- scenes you can create and edit ---
+
+    suspend fun scenes(): List<SceneFull> = JSONArray(text("GET", "/api/scenes")).mapObjects { s ->
+        SceneFull(
+            id = s.getString("id"),
+            name = s.getString("name"),
+            icon = s.optString("icon", ""),
+            steps = s.getJSONArray("actions").mapObjects { parseStep(it) },
+        )
+    }
+
+    /** The lights exactly as they are now, as scene steps. */
+    suspend fun captureScene(): List<SceneStep> =
+        JSONArray(text("GET", "/api/scenes/capture")).mapObjects { parseStep(it) }
+
+    /** Creates the scene when [id] is null, otherwise replaces that scene. */
+    suspend fun saveScene(id: String?, name: String, icon: String, steps: List<SceneStep>) {
+        val body = JSONObject().put("name", name).put("icon", icon)
+            .put("actions", JSONArray(steps.map { stepJson(it) }))
+        if (id == null) text("POST", "/api/scenes", body.toString()) else text("PUT", "/api/scenes/$id", body.toString())
+    }
+
+    suspend fun deleteScene(id: String) {
+        text("DELETE", "/api/scenes/$id")
+    }
+
+    // --- routines ---
+
+    suspend fun routines(): List<Routine> = JSONArray(text("GET", "/api/routines")).mapObjects { r ->
+        Routine(
+            id = r.getString("id"),
+            name = r.getString("name"),
+            enabled = r.optBoolean("enabled", true),
+            time = r.getString("time"),
+            days = r.getJSONArray("days").let { a -> (0 until a.length()).map { a.getInt(it) } },
+            scene = r.getString("scene"),
+        )
+    }
+
+    /** Creates the routine when [id] is null, otherwise replaces that routine. */
+    suspend fun saveRoutine(id: String?, name: String, time: String, days: List<Int>, scene: String, enabled: Boolean) {
+        val body = JSONObject().put("name", name).put("time", time).put("days", JSONArray(days))
+            .put("scene", scene).put("enabled", enabled)
+        if (id == null) text("POST", "/api/routines", body.toString()) else text("PUT", "/api/routines/$id", body.toString())
+    }
+
+    suspend fun deleteRoutine(id: String) {
+        text("DELETE", "/api/routines/$id")
+    }
+
+    private fun parseStep(o: JSONObject): SceneStep {
+        fun str(k: String) = if (o.has(k) && !o.isNull(k)) o.getString(k) else null
+        fun int(k: String) = if (o.has(k) && !o.isNull(k)) o.getInt(k) else null
+        return SceneStep(
+            light = str("light"),
+            on = if (o.has("on") && !o.isNull("on")) o.getBoolean("on") else null,
+            brightness = int("brightness"),
+            color = o.optJSONObject("color")?.let { Rgb(it.getInt("r"), it.getInt("g"), it.getInt("b")) },
+            kelvin = int("kelvin"),
+            vacuum = str("vacuum"),
+            preset = str("preset"),
+        )
+    }
+
+    private fun stepJson(s: SceneStep) = JSONObject().apply {
+        s.light?.let { put("light", it) }
+        s.on?.let { put("on", it) }
+        s.brightness?.let { put("brightness", it) }
+        s.color?.let { put("color", JSONObject().put("r", it.r).put("g", it.g).put("b", it.b)) }
+        s.kelvin?.let { put("kelvin", it) }
+        s.vacuum?.let { put("vacuum", it) }
+        s.preset?.let { put("preset", it) }
+    }
+
     // --- vacuum rooms, modes, map, presets ---
 
     /** Tidy room tiles + robot/dock/no-go zones for drawing the map. */
@@ -228,6 +328,7 @@ class HomeApi(baseUrl: String) {
                 brightness = l.getInt("brightness"),
                 color = Rgb(c.getInt("r"), c.getInt("g"), c.getInt("b")),
                 group = l.optString("group", ""),
+                kelvin = l.optInt("kelvin", 0),
             )
         }
         val v = o.getJSONObject("vacuum")

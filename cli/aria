@@ -1,0 +1,4 @@
+#!/bin/sh
+# aria for macOS / Linux. Put this folder on PATH (or symlink this file to /usr/local/bin/aria).
+dir=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+exec python3 "$dir/aria.py" "$@"

@@ -36,6 +36,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -77,7 +78,7 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 
-private val SWATCHES = listOf(
+internal val SWATCHES = listOf(
     Rgb(255, 180, 107), // warm white
     Rgb(255, 244, 229), // white
     Rgb(255, 64, 64),
@@ -88,9 +89,9 @@ private val SWATCHES = listOf(
     Rgb(255, 100, 180),
 )
 
-private fun Rgb.toColor() = Color(red = r, green = g, blue = b)
+internal fun Rgb.toColor() = Color(red = r, green = g, blue = b)
 
-private fun Rgb.near(o: Rgb) = abs(r - o.r) + abs(g - o.g) + abs(b - o.b) < 24
+internal fun Rgb.near(o: Rgb) = abs(r - o.r) + abs(g - o.g) + abs(b - o.b) < 24
 
 @Composable
 fun HomeScreen(vm: HomeViewModel) {
@@ -129,7 +130,9 @@ private fun Dashboard(vm: HomeViewModel) {
                 Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                Header(ui.connected, ui.error, onDock = vm::enterDockNow) { showSettings = true }
+                Header(ui.connected, ui.error, onDock = vm::enterDockNow, onRoutines = vm::openRoutines) {
+                    showSettings = true
+                }
                 val home = ui.home
                 when {
                     home == null -> Text(
@@ -139,7 +142,7 @@ private fun Dashboard(vm: HomeViewModel) {
                     )
 
                     wide -> {
-                        ScenesRow(home.scenes, vm::runScene)
+                        ScenesRow(home.scenes, vm::runScene, vm::newScene, vm::openScenes)
                         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                             Column(
                                 Modifier.weight(1.5f).fillMaxHeight().verticalScroll(rememberScrollState()),
@@ -159,7 +162,7 @@ private fun Dashboard(vm: HomeViewModel) {
                         Modifier.weight(1f).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        ScenesRow(home.scenes, vm::runScene)
+                        ScenesRow(home.scenes, vm::runScene, vm::newScene, vm::openScenes)
                         VacuumCard(home.vacuum, home.presets, vm)
                         NowPlayingCard(vm)
                         Lights(home.lights, vm)
@@ -171,6 +174,8 @@ private fun Dashboard(vm: HomeViewModel) {
 
     VacuumDetailDialog(vm)
     AddLightDialog(vm)
+    ScenesDialog(vm)
+    RoutinesDialog(vm)
 
     if (showSettings) SettingsDialog(ui.baseUrl, idleMinutes, { showSettings = false }) { url, idle ->
         vm.setBaseUrl(url)
@@ -180,7 +185,13 @@ private fun Dashboard(vm: HomeViewModel) {
 }
 
 @Composable
-private fun Header(connected: Boolean, error: String?, onDock: () -> Unit, onSettings: () -> Unit) {
+private fun Header(
+    connected: Boolean,
+    error: String?,
+    onDock: () -> Unit,
+    onRoutines: () -> Unit,
+    onSettings: () -> Unit,
+) {
     val now by produceState(LocalDateTime.now()) {
         while (true) {
             value = LocalDateTime.now()
@@ -210,19 +221,25 @@ private fun Header(connected: Boolean, error: String?, onDock: () -> Unit, onSet
             modifier = Modifier.width(if (connected) 90.dp else 220.dp),
         )
         TextButton(onClick = onDock) { Text("Dock mode") }
+        TextButton(onClick = onRoutines) { Text("Routines") }
         TextButton(onClick = onSettings) { Text("Settings") }
     }
 }
 
 @Composable
-private fun ScenesRow(scenes: List<Scene>, onRun: (String) -> Unit) {
-    if (scenes.isEmpty()) return
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+private fun ScenesRow(scenes: List<Scene>, onRun: (String) -> Unit, onNew: () -> Unit, onEdit: () -> Unit) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         scenes.forEach { s ->
             FilledTonalButton(onClick = { onRun(s.id) }, modifier = Modifier.height(56.dp)) {
                 Text("${s.icon}  ${s.name}".trim(), fontSize = 16.sp)
             }
         }
+        OutlinedButton(onClick = onNew, modifier = Modifier.height(56.dp)) { Text("+ New scene", fontSize = 16.sp) }
+        TextButton(onClick = onEdit) { Text("Edit scenes") }
     }
 }
 
