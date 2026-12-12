@@ -338,7 +338,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     fun saveRoutine(r: Routine) {
         viewModelScope.launch {
             try {
-                api.saveRoutine(r.id.ifBlank { null }, r.name.trim(), r.time, r.days, r.scene, r.enabled)
+                api.saveRoutine(r.id.ifBlank { null }, r.name.trim(), r.time, r.days, r.scene, r.enabled, r.end)
                 _routinesUi.update { it.copy(editing = null, editorError = null) }
                 loadRoutines()
             } catch (e: CancellationException) {
@@ -354,7 +354,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         _routinesUi.update { s -> s.copy(routines = s.routines.map { if (it.id == r.id) it.copy(enabled = enabled) else it }) }
         viewModelScope.launch {
             try {
-                api.saveRoutine(r.id, r.name, r.time, r.days, r.scene, enabled)
+                api.saveRoutine(r.id, r.name, r.time, r.days, r.scene, enabled, r.end)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

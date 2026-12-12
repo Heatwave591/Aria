@@ -104,7 +104,8 @@ fun RoutinesDialog(vm: HomeViewModel) {
                         Column(Modifier.weight(1f)) {
                             Text(rt.name, style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "${clock12(rt.time)}  ·  ${daysLabel(rt.days)}  ·  ${sceneName ?: "scene deleted"}",
+                                "${clock12(rt.time)}${rt.end?.let { " to ${clock12(it)}" } ?: ""}  ·  " +
+                                    "${daysLabel(rt.days)}  ·  ${sceneName ?: "scene deleted"}",
                                 color = if (sceneName == null) Bad else TextMuted,
                                 style = MaterialTheme.typography.bodyMedium,
                             )
@@ -151,6 +152,11 @@ private fun RoutineEditDialog(
     var days by remember(routine) { mutableStateOf(routine.days.toSet()) }
     var scene by remember(routine) { mutableStateOf(routine.scene.ifBlank { scenes.firstOrNull()?.id ?: "" }) }
     val time = "%02d:%02d".format(timeState.hour, timeState.minute)
+    var endOn by remember(routine) { mutableStateOf(routine.end != null) }
+    val (eh, em) = (routine.end ?: "23:00").split(":").map { it.toInt() }
+    val endState = rememberTimePickerState(initialHour = eh, initialMinute = em, is24Hour = false)
+    val end = if (endOn) "%02d:%02d".format(endState.hour, endState.minute) else null
+    val sameAsStart = end == time
     val chip = FilterChipDefaults.filterChipColors(
         selectedContainerColor = Accent.copy(alpha = 0.30f),
         selectedLabelColor = MaterialTheme.colorScheme.onSurface,
@@ -165,8 +171,27 @@ private fun RoutineEditDialog(
                     name, { name = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                     label = { Text("Name (optional)") },
                 )
-                Text("Time", style = MaterialTheme.typography.titleSmall)
+                Text("Starts at", style = MaterialTheme.typography.titleSmall)
                 TimePicker(state = timeState)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Turn off at a set time", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Turns off the lights this scene turned on" +
+                                " (and sends the vacuum home if the scene started it).",
+                            color = TextMuted,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    Switch(checked = endOn, onCheckedChange = { endOn = it })
+                }
+                if (endOn) {
+                    TimePicker(state = endState)
+                    if (sameAsStart) Text("The end time has to be different from the start.", color = Bad)
+                    else if (end != null && end < time) {
+                        Text("That is the next day.", color = TextMuted, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
                 Text("Days", style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     DAY_LABELS.forEachIndexed { i, label ->
@@ -199,7 +224,7 @@ private fun RoutineEditDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = days.isNotEmpty() && scene.isNotBlank(),
+                enabled = days.isNotEmpty() && scene.isNotBlank() && !sameAsStart,
                 onClick = {
                     val sceneName = scenes.firstOrNull { it.id == scene }?.name ?: "Routine"
                     onSave(
@@ -208,6 +233,7 @@ private fun RoutineEditDialog(
                             time = time,
                             days = days.sorted(),
                             scene = scene,
+                            end = end,
                         ),
                     )
                 },

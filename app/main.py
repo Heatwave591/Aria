@@ -110,11 +110,14 @@ class RoutineIn(BaseModel):
     days: list[int] = Field(min_length=1, max_length=7)  # Monday = 0 ... Sunday = 6
     scene: str = Field(min_length=1, max_length=80)
     enabled: bool = True
+    end: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")  # optional: turn it off then
 
     @model_validator(mode="after")
     def _days_ok(self):
         if any(d < 0 or d > 6 for d in self.days):
             raise ValueError("Days are 0 (Monday) to 6 (Sunday)")
+        if self.end == self.time:
+            raise ValueError("The end time must be different from the start time")
         self.days = sorted(set(self.days))
         return self
 
@@ -192,6 +195,10 @@ class Home:
                         # Mark it first, so a slow scene can't be started a second time.
                         self.routines.mark_run(r["id"], stamp)
                         asyncio.create_task(self._run_routine(r))
+                    stamp = due_stamp(r, now, end=True)
+                    if stamp:
+                        self.routines.mark_run(r["id"], stamp, "last_end")
+                        asyncio.create_task(self._end_routine(r))
             except Exception:
                 log.exception("Routine check failed")
             await asyncio.sleep(15)
@@ -206,6 +213,24 @@ class Home:
             await self.run_scene(scene)
         except Exception as e:  # one device failing shouldn't be fatal; it's logged for later
             log.warning("Routine %r: %s", routine["name"], getattr(e, "detail", e))
+
+    async def _end_routine(self, routine: dict) -> None:
+        """The end of a routine: turn off the lights its scene turned on, and send the vacuum home
+        if the scene started it."""
+        scene = next((s for s in self.scenes if s["id"] == routine["scene"]), None)
+        if scene is None:
+            log.warning("Routine %r end skipped: scene %r no longer exists", routine["name"], routine["scene"])
+            return
+        undo = [{"light": a["light"], "on": False} for a in scene["actions"] if a.get("light") and a.get("on") is not False]
+        if any(a.get("preset") or a.get("vacuum") == "start" for a in scene["actions"]):
+            undo.append({"vacuum": "dock"})
+        if not undo:
+            return
+        log.info("Ending routine %r (undoing scene %r)", routine["name"], scene["name"])
+        try:
+            await self.run_scene({"actions": undo})
+        except Exception as e:
+            log.warning("Routine %r end: %s", routine["name"], getattr(e, "detail", e))
 
     async def _refresh_vacuum(self) -> None:
         try:
@@ -622,7 +647,10 @@ def _routine_from(body: RoutineIn) -> dict:
         raise HTTPException(422, "Give the routine a name")
     if not any(s["id"] == body.scene for s in home.scenes):
         raise HTTPException(422, "That scene doesn't exist")
-    return {"name": name, "enabled": body.enabled, "time": body.time, "days": body.days, "scene": body.scene}
+    routine = {"name": name, "enabled": body.enabled, "time": body.time, "days": body.days, "scene": body.scene}
+    if body.end:
+        routine["end"] = body.end
+    return routine
 
 
 @app.get("/api/routines")

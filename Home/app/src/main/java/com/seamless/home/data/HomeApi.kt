@@ -36,7 +36,10 @@ data class SceneStep(
 /** A scene with everything it does (the dashboard's [Scene] only has the name and icon). */
 data class SceneFull(val id: String, val name: String, val icon: String, val steps: List<SceneStep>)
 
-/** Runs [scene] at [time] (24 h, "07:30") on [days] (Monday = 0 ... Sunday = 6). */
+/**
+ * Runs [scene] at [time] (24 h, "07:30") on [days] (Monday = 0 ... Sunday = 6). With an [end] time
+ * the bridge turns off what the scene turned on then; an end before the start means the next day.
+ */
 data class Routine(
     val id: String,
     val name: String,
@@ -44,6 +47,7 @@ data class Routine(
     val time: String,
     val days: List<Int>,
     val scene: String,
+    val end: String? = null,
 )
 
 /** How the bridge addresses a group: the name in lower case with dashes. */
@@ -190,13 +194,23 @@ class HomeApi(baseUrl: String) {
             time = r.getString("time"),
             days = r.getJSONArray("days").let { a -> (0 until a.length()).map { a.getInt(it) } },
             scene = r.getString("scene"),
+            end = if (r.isNull("end")) null else r.optString("end").ifBlank { null },
         )
     }
 
     /** Creates the routine when [id] is null, otherwise replaces that routine. */
-    suspend fun saveRoutine(id: String?, name: String, time: String, days: List<Int>, scene: String, enabled: Boolean) {
+    suspend fun saveRoutine(
+        id: String?,
+        name: String,
+        time: String,
+        days: List<Int>,
+        scene: String,
+        enabled: Boolean,
+        end: String?,
+    ) {
         val body = JSONObject().put("name", name).put("time", time).put("days", JSONArray(days))
             .put("scene", scene).put("enabled", enabled)
+        if (end != null) body.put("end", end)
         if (id == null) text("POST", "/api/routines", body.toString()) else text("PUT", "/api/routines/$id", body.toString())
     }
 
