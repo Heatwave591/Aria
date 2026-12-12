@@ -3,7 +3,7 @@ package com.seamless.home.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -53,7 +53,7 @@ fun DockScreen(vm: HomeViewModel, onWake: () -> Unit) {
         .takeIf { it.active && it.playing && it.title.isNotBlank() }
         ?.let { listOf(it.title, it.artist).filter { s -> s.isNotBlank() }.joinToString("  ·  ") }
 
-    Box(
+    BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
@@ -62,21 +62,27 @@ fun DockScreen(vm: HomeViewModel, onWake: () -> Unit) {
             .pointerInput(Unit) { detectTapGestures(onPress = { onWake() }) },
         contentAlignment = Alignment.Center,
     ) {
+        // The clock scales to whatever screen this is: about 0.27 of the width keeps "12:34" inside it
+        // (portrait phone), and 0.42 of the height leaves room for the lines below (landscape phone).
+        // On the tablet both limits are above the original 210, so it looks the same as before.
+        val clock = minOf(210f, maxWidth.value * 0.27f, maxHeight.value * 0.42f)
+        val small = clock < 150f
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 now.format(DateTimeFormatter.ofPattern("h:mm")),
                 color = CLOCK_COLOR,
-                fontSize = 210.sp,
+                fontSize = clock.sp,
                 fontWeight = FontWeight.Thin,
+                maxLines = 1,
             )
             Text(
                 now.format(DateTimeFormatter.ofPattern("EEEE, MMMM d")),
                 color = TextMuted,
-                fontSize = 30.sp,
+                fontSize = if (small) 20.sp else 30.sp,
                 fontWeight = FontWeight.Light,
             )
-            vacuumLine?.let { DockLine(it) }
-            musicLine?.let { DockLine("♪  $it") }
+            vacuumLine?.let { DockLine(it, small) }
+            musicLine?.let { DockLine("♪  $it", small) }
         }
     }
 }
@@ -84,14 +90,14 @@ fun DockScreen(vm: HomeViewModel, onWake: () -> Unit) {
 private val ACTIVE_VACUUM = setOf("cleaning", "paused", "returning")
 
 @Composable
-private fun DockLine(text: String) {
+private fun DockLine(text: String, small: Boolean) {
     Text(
         text,
         color = TextMuted,
-        fontSize = 22.sp,
+        fontSize = if (small) 16.sp else 22.sp,
         textAlign = TextAlign.Center,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.padding(top = 18.dp, start = 48.dp, end = 48.dp),
+        modifier = Modifier.padding(top = if (small) 10.dp else 18.dp, start = 24.dp, end = 24.dp),
     )
 }

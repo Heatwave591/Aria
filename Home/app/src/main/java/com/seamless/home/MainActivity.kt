@@ -1,5 +1,6 @@
 package com.seamless.home
 
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.view.MotionEvent
 import android.view.WindowManager
@@ -22,6 +23,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // A tablet on a stand stays landscape (the manifest says so). A phone follows how it is held.
+        if (resources.configuration.smallestScreenWidthDp < 600) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        }
         enableEdgeToEdge()
         // Dock behaviour: screen stays on, system bars hidden (swipe from the edge to show them).
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

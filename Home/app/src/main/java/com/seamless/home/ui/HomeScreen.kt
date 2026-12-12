@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -33,7 +34,10 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -125,14 +129,23 @@ private fun Dashboard(vm: HomeViewModel) {
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
         BoxWithConstraints(Modifier.padding(pad).fillMaxSize()) {
+            // Two independent questions, so every shape works: is there room for two columns (a tablet,
+            // or a phone on its side), and is the screen small enough to need tighter spacing and a
+            // smaller header (any phone, in either direction).
             val wide = maxWidth >= 720.dp
+            val compact = maxWidth < 600.dp || maxHeight < 480.dp
+            val narrow = maxWidth < 600.dp
             Column(
-                Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                Modifier.fillMaxSize().padding(
+                    horizontal = if (compact) 14.dp else 28.dp,
+                    vertical = if (compact) 8.dp else 20.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 20.dp),
             ) {
-                Header(ui.connected, ui.error, onDock = vm::enterDockNow, onRoutines = vm::openRoutines) {
-                    showSettings = true
-                }
+                Header(
+                    ui.connected, ui.error, compact = compact, narrow = narrow,
+                    onDock = vm::enterDockNow, onRoutines = vm::openRoutines,
+                ) { showSettings = true }
                 val home = ui.home
                 when {
                     home == null -> Text(
@@ -162,10 +175,11 @@ private fun Dashboard(vm: HomeViewModel) {
                         Modifier.weight(1f).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
+                        // One column: lights first, since they are what gets used most from a phone.
                         ScenesRow(home.scenes, vm::runScene, vm::newScene, vm::openScenes)
+                        Lights(home.lights, vm)
                         VacuumCard(home.vacuum, home.presets, vm)
                         NowPlayingCard(vm)
-                        Lights(home.lights, vm)
                     }
                 }
             }
@@ -188,6 +202,8 @@ private fun Dashboard(vm: HomeViewModel) {
 private fun Header(
     connected: Boolean,
     error: String?,
+    compact: Boolean,
+    narrow: Boolean,
     onDock: () -> Unit,
     onRoutines: () -> Unit,
     onSettings: () -> Unit,
@@ -199,30 +215,61 @@ private fun Header(
         }
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                now.format(DateTimeFormatter.ofPattern("h:mm")),
-                fontSize = 64.sp,
-                fontWeight = FontWeight.Light,
-            )
-            Text(
-                now.format(DateTimeFormatter.ofPattern("EEEE, MMMM d")),
-                color = TextMuted,
-                style = MaterialTheme.typography.titleMedium,
-            )
+        if (compact) {
+            // Time and date side by side on one line, to save height.
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    now.format(DateTimeFormatter.ofPattern("h:mm")),
+                    fontSize = 40.sp,
+                    fontWeight = FontWeight.Light,
+                )
+                Text(
+                    now.format(DateTimeFormatter.ofPattern(if (narrow) "EEE, MMM d" else "EEEE, MMMM d")),
+                    color = TextMuted,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    modifier = Modifier.padding(bottom = 7.dp),
+                )
+            }
+        } else {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    now.format(DateTimeFormatter.ofPattern("h:mm")),
+                    fontSize = 64.sp,
+                    fontWeight = FontWeight.Light,
+                )
+                Text(
+                    now.format(DateTimeFormatter.ofPattern("EEEE, MMMM d")),
+                    color = TextMuted,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
         }
         Box(Modifier.size(10.dp).clip(CircleShape).background(if (connected) Ok else Bad))
         Spacer(Modifier.width(8.dp))
-        Text(
-            if (connected) "Connected" else (error ?: "Offline"),
-            color = TextMuted,
-            style = MaterialTheme.typography.bodyMedium,
-            maxLines = 1,
-            modifier = Modifier.width(if (connected) 90.dp else 220.dp),
-        )
-        TextButton(onClick = onDock) { Text("Dock mode") }
-        TextButton(onClick = onRoutines) { Text("Routines") }
-        TextButton(onClick = onSettings) { Text("Settings") }
+        if (narrow) {
+            // Not enough room for the words, so just the dot (red = look at the message below) and a menu.
+            var menu by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, contentDescription = "Menu") }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Dock mode") }, onClick = { menu = false; onDock() })
+                    DropdownMenuItem(text = { Text("Routines") }, onClick = { menu = false; onRoutines() })
+                    DropdownMenuItem(text = { Text("Settings") }, onClick = { menu = false; onSettings() })
+                }
+            }
+        } else {
+            Text(
+                if (connected) "Connected" else (error ?: "Offline"),
+                color = TextMuted,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                modifier = Modifier.width(if (connected) 90.dp else 220.dp),
+            )
+            TextButton(onClick = onDock) { Text("Dock mode") }
+            TextButton(onClick = onRoutines) { Text("Routines") }
+            TextButton(onClick = onSettings) { Text("Settings") }
+        }
     }
 }
 

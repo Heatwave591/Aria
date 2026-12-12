@@ -94,7 +94,7 @@ fun MapTiles(
             layout != null -> {
                 TileCanvas(layout, selected, onToggle)
                 Text(
-                    "Tap a room to select it · pinch to zoom · double-tap to reset",
+                    "Tap a room · pinch to zoom · double-tap to reset",
                     color = TextMuted,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.align(Alignment.BottomCenter).padding(10.dp),
